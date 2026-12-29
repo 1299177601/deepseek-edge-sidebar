@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeepSeek Edge Sidebar</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5H5.5L8 17.4A8.5 8.5 0 1 1 21 12Z" />
+            <circle cx="9" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="12.5" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="16" cy="12" r="1" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <span class="brand-name">Edge Sidebar</span>
+        <span class="brand-model" id="modelBadge">deepseek-v4.1-flash</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnNew" class="icon-btn" type="button" title="新建会话" aria-label="新建会话">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button id="btnMemory" class="icon-btn" type="button" title="记忆" aria-label="记忆">
+          <svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0-3 3.9A4 4 0 0 0 8 16a4 4 0 0 0 4 4z"/><path d="M12 3a4 4 0 0 1 4 4v1a4 4 0 0 1 3 3.9A4 4 0 0 1 16 16a4 4 0 0 1-4 4z"/><path d="M12 3v17"/></svg>
+        </button>
+        <button id="btnHistory" class="icon-btn" type="button" title="历史会话" aria-label="历史会话">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </button>
+        <button id="btnClear" class="icon-btn" type="button" title="清空当前会话" aria-label="清空当前会话">
+          <svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>
+        </button>
+        <button id="btnSettings" class="icon-btn" type="button" title="设置" aria-label="设置">
+          <svg viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3"/><path d="M12 21v-9M12 8V3"/><path d="M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="chatScroll" class="chat-scroll">
+      <div id="emptyState" class="empty-state">
+        <div class="empty-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a8.5 8.5 0 0 1-8.5 8.5H5.5L8 17.4A8.5 8.5 0 1 1 21 12Z" />
+            <circle cx="9" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="12.5" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="16" cy="12" r="1" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <div class="empty-title">有什么可以帮你？</div>
+        <div class="empty-sub">在下方输入问题，Enter 发送，Shift+Enter 换行。<br />可用底部按钮读取当前网页、或截图提问；对话记录只保存在本机浏览器中。</div>
+      </div>
+      <div id="messages" class="messages"></div>
+    </main>
+
+    <footer class="composer-wrap">
+      <div id="notice" class="notice" hidden></div>
+      <div class="context-bar">
+        <button id="btnPageToggle" class="chip-btn" type="button" aria-pressed="false" title="开启后，每条消息会自动附带左侧当前网页的内容">
+          <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+          <span>读取页面</span>
+          <span id="pageToggleState" class="chip-state">关</span>
+        </button>
+        <button id="btnReadOnce" class="chip-btn" type="button" title="读取一次当前页面内容，作为下一条消息的上下文（不开启自动读取）">
+          <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></svg>
+          <span>读一次</span>
+        </button>
+        <button id="btnScreenshot" class="chip-btn" type="button" title="截取左侧当前网页画面">
+          <svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>截图</span>
+          <kbd id="shortcutLabel">Ctrl+Shift+Y</kbd>
+        </button>
+        <label class="effort-pick" title="思考强度：越高思考越深，消耗的 token 也越多">
+          <span>思考</span>
+          <select id="selectEffort" aria-label="思考强度">
+            <option value="off">关闭</option>
+            <option value="low">低</option>
+            <option value="high">高</option>
+            <option value="max">最高</option>
+          </select>
+        </label>
+      </div>
+      <div id="cacheBar" class="cache-bar" title="最近一次回复的输入 token 缓存命中情况">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v6c0 1.66 3.13 3 7 3s7-1.34 7-3V5"/><path d="M5 11v6c0 1.66 3.13 3 7 3s7-1.34 7-3v-6"/></svg>
+        <span id="cacheText">缓存命中 —</span>
+      </div>
+      <div id="attachments" class="attachments" hidden></div>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="发消息…" spellcheck="false"></textarea>
+        <button id="btnSend" class="send-btn" type="button" title="发送" aria-label="发送">
+          <svg id="sendIcon" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+          <svg id="stopIcon" viewBox="0 0 24 24" hidden><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+      <div class="composer-hint">
+        <span id="memoryHint" class="memory-hint" role="button" tabindex="0" title="打开记忆面板" hidden></span>
+        <span>内容由 AI 生成，仅供参考</span>
+      </div>
+    </footer>
+  </div>
+
+  <div id="historyOverlay" class="overlay" hidden>
+    <aside class="drawer">
+      <div class="drawer-head">
+        <span>历史会话</span>
+        <button id="btnCloseHistory" class="icon-btn" type="button" title="关闭" aria-label="关闭历史会话">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+    </aside>
+  </div>
+
+  <div id="settingsOverlay" class="overlay center" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-label="设置">
+      <div class="modal-head">
+        <span>设置</span>
+        <button id="btnCloseSettings" class="icon-btn" type="button" title="关闭" aria-label="关闭设置">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <label class="field" for="inputApiKey">
+          <span class="field-label">DeepSeek API Key</span>
+          <div class="key-row">
+            <input id="inputApiKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+            <button id="btnToggleKey" class="ghost-btn" type="button">显示</button>
+          </div>
+          <span class="field-hint">仅保存在本机浏览器扩展存储（chrome.storage.local），不会写死在代码里。</span>
+        </label>
+        <label class="field" for="inputModel">
+          <span class="field-label">模型</span>
+          <input id="inputModel" type="text" placeholder="deepseek-v4.1-flash" autocomplete="off" spellcheck="false" />
+          <span class="field-hint">默认 deepseek-v4.1-flash，可手动填写其他模型名。</span>
+        </label>
+        <div class="field">
+          <span class="field-label">截图快捷键</span>
+          <div class="key-row">
+            <input id="inputShortcut" type="text" readonly placeholder="点击后按下组合键" autocomplete="off" spellcheck="false" />
+            <button id="btnResetShortcut" class="ghost-btn" type="button">恢复默认</button>
+          </div>
+          <span class="field-hint">点击输入框后按下组合键录制（需含 Ctrl / Alt / Meta 之一；Backspace 清除，Esc 取消）。侧边栏有焦点时生效，默认 Ctrl+Shift+Y。</span>
+        </div>
+        <div class="endpoint-info">
+          <div class="endpoint-label">接口</div>
+          <div class="endpoint-value">https://api.deepseek.com/anthropic/v1/messages</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnSaveSettings" class="primary-btn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="memoryOverlay" class="overlay center" hidden>
+    <div class="modal memory-modal" role="dialog" aria-modal="true" aria-label="记忆">
+      <div class="modal-head">
+        <span>记忆</span>
+        <button id="btnCloseMemory" class="icon-btn" type="button" title="关闭" aria-label="关闭记忆">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div id="memoryRoot" class="memory-root"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="content-builder.js"></script>
+  <script src="sse-parser.js"></script>
+  <script src="memory-core.js"></script>
+  <script src="memory-store.js"></script>
+  <script src="memory-ui.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

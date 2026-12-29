@@ -1,0 +1,14 @@
+# 本地测试临时 profile / 打包产物
+test/.profile/
+*.zip
+*.crx
+*.pem
+*.log
+
+# 本地密钥与备份（不要提交任何真实 API Key）
+.env
+*.key
+*.secret
+secrets.json
+api-key.txt
+*.bak

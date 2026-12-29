@@ -1,0 +1,146 @@
+# DeepSeek Edge Sidebar
+
+Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建），接入 DeepSeek 的 Anthropic 兼容端点。支持 SSE 流式输出、本地会话历史、清空会话、读取当前网页、快捷键截图提问、思考强度选择、内置跨会话记忆与缓存命中率显示。
+
+## 功能（MVP）
+
+- 侧边栏聊天面板：Enter 发送，Shift+Enter 换行，长文本自动增高
+- SSE 流式输出（Anthropic Messages 事件：`content_block_delta` / `text_delta`）
+- 停止生成（流式时发送按钮变为停止）
+- 模型可配：默认 `deepseek-v4.1-flash`，可在设置里改成其他模型名
+- 若模型返回 thinking 块，会以可折叠“思考过程”展示；展开时文字逐行淡入（每行延迟 35ms），流式期间实时追加；回复完成后自动折叠
+- 思考强度：输入框下方“思考”下拉可选 关闭 / 低 / 高 / 最高（默认 高）。关闭时发送 `thinking: {type: "disabled"}`，其余发送 `thinking: {type: "enabled"}` + `output_config: {effort: "low" | "high" | "max"}`
+- 缓存命中率显示：输入框上方（“读取页面 / 读一次 / 截图”工具条与输入框之间）显示最近一次回复的输入 token 缓存命中率，如“缓存命中 98%”，悬停可看命中 / 总输入 / 输出 tokens。数值来自服务端流式 `usage`（`message_start` 与 `message_delta.usage` 合并），随消息保存在本地历史里，切换会话时按该会话最近一条回复显示；还没有数据时显示“缓存命中 —”
+- 等待回复时显示三个点依次放大缩小的波浪动画
+- 本地会话历史：新建会话、切换会话、删除会话，最多保留 50 条
+- 清空当前会话
+- 网页联动（默认关闭）：
+  - 输入框下方“网页上下文”开关：开启后，每次发送都会自动把当前活动网页的正文（最多 12000 字符）随问题一起发给模型
+  - “读取当前页”按钮：只读当前网页一次，不改变开关状态；读取结果以“已读取 · 标题 · N 字”显示，可移除
+  - 网页内容以【网页标题】【网页地址】【网页正文】结构作为用户消息的附加文本块发送
+- 快捷键截图（默认 `Ctrl+Shift+Y`）：
+  - 截图当前可见标签页并作为图片随下一条消息发送，最多可附带 4 张，可逐张移除
+  - 设置里“截图快捷键”可点击录制自定义组合（至少一个 Ctrl / Alt / Shift + 主键）；Esc 取消，Backspace 清空表示禁用；点“恢复默认”回到 `Ctrl+Shift+Y`
+  - 全局有效（侧边栏或网页获得焦点时都能触发）；设置页快捷键栏会显示当前按键
+- 内置跨会话记忆（参考木偶记忆的轻量实现，纯前端、无构建）：
+  - 顶栏脑图标打开「记忆」面板：卡片 / 记忆 / 候选 / 数据四个标签页
+  - 四张卡片：核心记忆（上限 600 字）、行为规则（800 字）、当前状态（400 字，仅首轮注入）、用户画像（600 字）；文本里的 `〔出处：…〕` 与 `｜来源：…` 不计字数、不会被注入
+  - 注入（缓存友好）：每轮固定发送核心 / 规则 / 画像三张卡片作为 `system`，逐轮逐字一致；会变化的「当前状态」（仅首轮）+ 按当轮问题检索的最多 3 条相关条目，作为附加文本块接在当轮用户消息末尾（不写进历史）。这样 system 与历史消息前缀每轮保持不变，DeepSeek 服务端的前缀缓存才容易命中；总长度上限约 3000 字
+  - 记忆条目分事实 / 规则 / 偏好 / 笔记 / 摘要五种，可标废、恢复、删除；助手和用户消息气泡 hover 时有「记住」按钮，一键存为笔记
+  - 候选：发送消息时本地词表扫描（零模型调用、不花钱），像“记住我喜欢…”“以后不要…”“我不吃…”这类话会进入候选；底部显示「候选 N」，到候选页接受后才写入长期记忆
+  - 自动摘要（默认关闭）：数据页开启后，每 N 轮（2～20 可选）用当前模型把最近对话压缩成一条「摘要」条目，会消耗 token
+  - 记忆面板数据页可导出 / 导入 JSON、清空全部记忆
+  - 记忆存本机 `IndexedDB`，与 `chrome.storage.local` 里存的 API Key、会话历史分开
+- API Key 在设置里填写，存 `chrome.storage.local`，代码里不写死
+- 请求失败时展示 HTTP 状态码与接口返回的错误信息
+- 自动适配系统浅色 / 深色主题
+
+## 安装（Edge 开发者模式）
+
+1. 打开 `edge://extensions/`
+2. 打开左下角（或右上角）的“开发人员模式”
+3. 点击“加载解压缩的扩展”，选择本目录（`edge-ai-sidebar`，含 `manifest.json` 的那一层）
+4. 点击工具栏上的扩展图标即可打开侧边栏（如果图标被折叠在拼图菜单里，先在扩展列表点“固定”或右键选“在边栏中显示”）
+5. 更新代码后，在 `edge://extensions/` 点本扩展的“重新加载”即可生效（已打开的侧边栏需关掉重开）
+
+## 配置 API Key
+
+点击侧边栏右上角设置图标（滑杆图标）：
+
+- **DeepSeek API Key**：`sk-...`，保存到 `chrome.storage.local`，仅本机可见
+- **模型**：默认 `deepseek-v4.1-flash`，切换 reasoner 时在此填写对应模型名即可
+- **截图快捷键**：点击输入框后按组合键录制；Esc 取消，Backspace 清空为禁用
+
+接口固定为：
+
+```
+POST https://api.deepseek.com/anthropic/v1/messages
+Content-Type: application/json
+x-api-key: <你的 API Key>
+anthropic-version: 2023-06-01
+```
+
+请求体：`{ model, max_tokens: 4096, stream: true, messages, system?, thinking?, output_config? }`
+
+网页上下文以用户消息的附加文本块发送（结构见 `content-builder.js` 的 `buildPageText`）；截图以 base64 图片块发送：
+
+```json
+{ "role": "user", "content": [
+  { "type": "text", "text": "..." },
+  { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "..." } }
+] }
+```
+
+截图会先压缩：最长边缩到 1280px 以内，JPEG 质量 0.78，避免大图撑爆上下文。
+
+## 文件结构
+
+```
+edge-ai-sidebar/
+├─ LICENSE                MIT + No Claude 许可证（MITNC-1.0）
+├─ .gitignore             忽略本地临时文件与密钥/备份
+├─ manifest.json          MV3 清单：sidePanel、storage、scripting、host_permissions
+├─ background.js          点击工具栏图标打开侧边栏
+├─ sidepanel.html         侧边栏页面（聊天区 + 历史抽屉 + 设置弹窗）
+├─ sidepanel.css          样式（浅色/深色自适应）
+├─ sidepanel.js           聊天、SSE 流式、会话历史、设置、网页读取、截图、快捷键、记忆注入与自动摘要
+├─ content-builder.js     网页文本与图片消息构造（纯函数，可单测）
+├─ sse-parser.js          SSE 分块解析器（纯函数，可单测）
+├─ memory-core.js         记忆核心逻辑（纯函数：状态归一化、卡片/条目/候选/检索/注入/摘要提示词/导入导出）
+├─ memory-store.js        IndexedDB 持久化
+├─ memory-ui.js           记忆面板渲染与交互（卡片 / 记忆 / 候选 / 数据）
+├─ icons/                 扩展图标 16/32/48/128
+├─ tools/make-icons.ps1   重新生成图标（PowerShell + System.Drawing，可选）
+├─ test/sse-parser.test.js 解析器测试
+├─ test/content-builder.test.js 内容构造测试
+├─ test/memory-core.test.js 记忆核心逻辑单测
+└─ test/edge-cdp.test.mjs  端到端冒烟测试（无头 Edge + Chrome DevTools Protocol）
+```
+
+## 测试
+
+需要 Node 18+：
+
+```
+node test/sse-parser.test.js
+node test/content-builder.test.js
+node test/memory-core.test.js
+node --check sidepanel.js
+node --check background.js
+node --check content-builder.js
+node --check memory-core.js
+node --check memory-store.js
+node --check memory-ui.js
+node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到端冒烟，需要 Edge 在默认安装路径
+```
+
+`test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化，共 21 项，不会消耗真实 API Key。
+
+## 说明与限制
+
+- 流式响应依赖侧边栏页面存活：关闭侧边栏会中断正在生成的回复（已生成的部分会保留在历史里）。
+- 会话历史保存在本机 `chrome.storage.local`（约 10MB 上限内），不会上传到第三方。
+- 消息按纯文本渲染（保留换行），未做 Markdown 渲染。
+- 网页读取需要扩展被授予“在所有网站读取数据”的权限（`host_permissions: <all_urls>`）；Edge 内置页面（`edge://`、扩展商店等）无法读取，会给出提示。网页正文只取当前可见标签页的 `article` / `main` / `body` 纯文本，不注入页面、不修改页面。
+- 图片截图需要扩展的“读取和更改所有网站上的数据”权限；对 Edge 内置页面截图同样会失败，会给出提示。
+- 快捷键是页面内捕获的 keydown，不是系统级 `chrome.commands`：侧边栏作为扩展页面常驻，网页获得焦点时按 `Ctrl+Shift+Y` 也能触发截图（前提是该网页没有抢占同一快捷键）。
+- 思考强度按 Anthropic 兼容端点的 `thinking` + `output_config.effort` 字段发送；不同模型对字段的支持可能有差异，如接口报错请把错误信息发给开发者。
+- 模型名默认 `deepseek-v4.1-flash`；如果接口返回模型不支持或 404，在设置里改成账号可用的模型名（如 `deepseek-flash` / `deepseek-v4-pro`）即可。
+- 记忆注入会把稳定卡片作为 `system`、当轮状态与相关条目作为附加文本块随请求发给 DeepSeek（这是“跨对话记得”的方式）；不想发就关闭「对话中注入记忆」或清空卡片。
+- 缓存命中率由服务端 `usage` 算出（`cache_read_input_tokens / 总输入`，总输入 = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`）。DeepSeek 的 Anthropic 兼容端点会忽略 `cache_control`，缓存位置不由扩展控制；这里只做“前缀稳定”（卡片进 system，动态记忆不进 system 也不进历史）让命中更容易发生。改动记忆卡片、切换模型或思考强度都可能降低命中率；首次请求通常显示 0% 或取决于服务端是否返回该字段。
+- 记忆数据只存在本机 IndexedDB；卸载扩展、清除浏览器数据或换 profile 会丢失，可在记忆面板「数据」页导出 JSON 备份。
+- 候选扫描是本地关键词规则（不是模型判断），漏扫或误扫可以在候选页忽略；只有「自动摘要」会额外调用模型并消耗 token。
+- 自动摘要按轮次计数触发（所有会话累计），每轮只可能生成一条摘要，来源记为会话标题。
+- 后续可扩展：划词提问（`contextMenus` / 右键菜单）、多标签页内容读取、Markdown 渲染、选中历史会话继续、模型下拉预设。
+
+## 隐私与数据
+
+- API Key、会话历史、设置只保存在本机浏览器的 `chrome.storage.local`；记忆数据只保存在本机 `IndexedDB`。
+- 扩展没有任何统计或遥测。唯一的网络请求是发往 `https://api.deepseek.com` 的对话请求，内容包含你的消息，以及（开启或触发时）记忆注入、当前网页正文与截图。
+- 密钥不写在代码里，由使用者自己在设置页填写；全部代码都在本仓库中，可直接审查。
+
+## 许可证
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)：对除 Anthropic, PBC 及其关联方、代表其行为的人员，以及 Claude、Claude Code 等由其拥有或运营的产品、抓取器、训练/评估管线以外的任何人，按 MIT 风格授权——可以自由使用、修改、合并、发布、再分发和**商用**；Anthropic 及其关联方不获得任何许可。完整条款见 [LICENSE](LICENSE)，许可模板出自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+
+> 说明：由于排除了特定主体，按 OSI 的定义该许可属于**源码公开（source-available）**，并非 OSI 认证的开源许可；GitHub 会显示为 Other / 自定义许可。
