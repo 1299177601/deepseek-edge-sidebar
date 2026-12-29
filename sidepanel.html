@@ -123,18 +123,28 @@
         </button>
       </div>
       <div class="modal-body">
+        <label class="field" for="selectProvider">
+          <span class="field-label">接口协议</span>
+          <select id="selectProvider" autocomplete="off"></select>
+          <span class="field-hint">不同协议的 API Key / Base URL / 模型分开保存，切换协议不会丢掉另一边的配置。</span>
+        </label>
         <label class="field" for="inputApiKey">
-          <span class="field-label">DeepSeek API Key</span>
+          <span class="field-label" id="labelApiKey">DeepSeek API Key</span>
           <div class="key-row">
             <input id="inputApiKey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false" />
             <button id="btnToggleKey" class="ghost-btn" type="button">显示</button>
           </div>
           <span class="field-hint">仅保存在本机浏览器扩展存储（chrome.storage.local），不会写死在代码里。</span>
         </label>
+        <label class="field" for="inputBaseUrl">
+          <span class="field-label">Base URL</span>
+          <input id="inputBaseUrl" type="text" placeholder="https://api.deepseek.com/anthropic" autocomplete="off" spellcheck="false" />
+          <span class="field-hint" id="baseUrlHint">建议填接口根地址（如 https://api.deepseek.com/anthropic），会自动补全路径；也可填完整路径。</span>
+        </label>
         <label class="field" for="inputModel">
           <span class="field-label">模型</span>
           <input id="inputModel" type="text" placeholder="deepseek-v4.1-flash" autocomplete="off" spellcheck="false" />
-          <span class="field-hint">默认 deepseek-v4.1-flash，可手动填写其他模型名。</span>
+          <span class="field-hint" id="modelHint">默认 deepseek-v4.1-flash，可手动填写其他模型名（以账号实际可用为准）。</span>
         </label>
         <div class="field">
           <span class="field-label">截图快捷键</span>
@@ -145,8 +155,8 @@
           <span class="field-hint">点击输入框后按下组合键录制（需含 Ctrl / Alt / Meta 之一；Backspace 清除，Esc 取消）。侧边栏有焦点时生效，默认 Ctrl+Shift+Y。</span>
         </div>
         <div class="endpoint-info">
-          <div class="endpoint-label">接口</div>
-          <div class="endpoint-value">https://api.deepseek.com/anthropic/v1/messages</div>
+          <div class="endpoint-label">请求地址</div>
+          <div class="endpoint-value" id="endpointValue">https://api.deepseek.com/anthropic/v1/messages</div>
         </div>
       </div>
       <div class="modal-foot">
@@ -171,6 +181,7 @@
 
   <script src="content-builder.js"></script>
   <script src="sse-parser.js"></script>
+  <script src="providers.js"></script>
   <script src="memory-core.js"></script>
   <script src="memory-store.js"></script>
   <script src="memory-ui.js"></script>

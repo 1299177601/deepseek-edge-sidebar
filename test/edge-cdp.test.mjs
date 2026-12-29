@@ -1099,6 +1099,162 @@ try {
   assert.equal(cacheAfterSwitch, '缓存命中 90%', '切回旧会话应显示该会话的命中率: ' + cacheAfterSwitch);
   console.log('PASS 缓存命中率显示（位于读取页面与输入框之间，90%，usage 持久化、按会话恢复）');
 
+  // 22. 协议适配层：设置里切换 OpenAI 兼容协议、分协议保存、请求构造与流式解析
+  const provUi = await evalJs(`(async () => {
+    document.getElementById('btnSettings').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const sel = document.getElementById('selectProvider');
+    const options = [...sel.options].map((o) => o.value);
+    const before = {
+      provider: sel.value,
+      apiKey: document.getElementById('inputApiKey').value,
+      baseUrl: document.getElementById('inputBaseUrl').value,
+      model: document.getElementById('inputModel').value,
+      effortDisabled: document.getElementById('selectEffort').disabled
+    };
+    sel.value = 'openai';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    const afterSwitch = {
+      apiKey: document.getElementById('inputApiKey').value,
+      baseUrl: document.getElementById('inputBaseUrl').value,
+      model: document.getElementById('inputModel').value,
+      label: document.getElementById('labelApiKey').textContent,
+      effortDisabled: document.getElementById('selectEffort').disabled
+    };
+    const d0 = await chrome.storage.local.get('geekSidebarSettings');
+    const notYetSaved = d0.geekSidebarSettings && d0.geekSidebarSettings.provider;
+    document.getElementById('inputApiKey').value = 'sk-openai-test';
+    document.getElementById('inputBaseUrl').value = 'https://api.openai.com/v1';
+    document.getElementById('inputModel').value = 'gpt-test-model';
+    document.getElementById('btnSaveSettings').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const d1 = await chrome.storage.local.get('geekSidebarSettings');
+    const se = d1.geekSidebarSettings || {};
+    return {
+      options, before, afterSwitch, notYetSaved,
+      saved: {
+        provider: se.provider,
+        topKey: se.apiKey,
+        closed: document.getElementById('settingsOverlay').hidden,
+        effortDisabled: document.getElementById('selectEffort').disabled,
+        deepseek: (se.providers && se.providers['deepseek-anthropic']) || null,
+        openai: (se.providers && se.providers.openai) || null
+      }
+    };
+  })()`);
+  assert.ok(provUi.options.includes('deepseek-anthropic') && provUi.options.includes('openai'), '设置里应有两种协议可选');
+  assert.equal(provUi.before.provider, 'deepseek-anthropic', '默认协议应为 DeepSeek Anthropic 兼容');
+  assert.equal(provUi.before.apiKey, 'sk-test-123');
+  assert.equal(provUi.before.model, 'deepseek-v4.1-flash');
+  assert.equal(provUi.before.effortDisabled, false, 'DeepSeek 协议下思考档位可用');
+  assert.equal(provUi.afterSwitch.apiKey, '', '新协议的 key 不应沿用 DeepSeek 的 key');
+  assert.equal(provUi.afterSwitch.baseUrl, 'https://api.openai.com/v1', '切到 OpenAI 应显示其默认 base URL');
+  assert.equal(provUi.afterSwitch.model, 'gpt-4o-mini', '切到 OpenAI 应显示其默认模型');
+  assert.ok(provUi.afterSwitch.label.includes('OpenAI'), 'API Key 标签应随协议变化: ' + provUi.afterSwitch.label);
+  // 未保存前主界面仍按生效协议（DeepSeek）运行，所以思考档位此时仍可用；保存后才禁用（见 saved.effortDisabled）
+  assert.equal(provUi.afterSwitch.effortDisabled, false, '只是切换下拉未保存时，主界面生效状态不应变化');
+  assert.equal(provUi.notYetSaved, 'deepseek-anthropic', '只是切换下拉未保存时，生效协议不应变化');
+  assert.equal(provUi.saved.provider, 'openai', '保存后生效协议应为 openai');
+  assert.equal(provUi.saved.topKey, 'sk-openai-test');
+  assert.equal(provUi.saved.closed, true, '保存后设置弹窗应关闭');
+  assert.equal(provUi.saved.effortDisabled, true, '保存 OpenAI 配置后思考档位保持禁用');
+  assert.equal(provUi.saved.deepseek && provUi.saved.deepseek.apiKey, 'sk-test-123', 'DeepSeek 的 key 应保留在分协议配置里');
+  assert.equal(provUi.saved.deepseek && provUi.saved.deepseek.model, 'deepseek-v4.1-flash', 'DeepSeek 的模型名应保留');
+  assert.deepEqual(provUi.saved.openai, { apiKey: 'sk-openai-test', baseUrl: 'https://api.openai.com/v1', model: 'gpt-test-model' }, 'OpenAI 配置应独立保存');
+
+  const oaMock = `(() => {
+    window.__calls = [];
+    const nl = String.fromCharCode(10) + String.fromCharCode(10);
+    window.fetch = async (url, opts) => {
+      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      window.__calls.push({ url: String(url), headers: opts && opts.headers, body });
+      if (!body || body.stream !== true) {
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '摘要：测试' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const enc = new TextEncoder();
+      const chunks = [
+        'data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: '先想一下' } }] }) + nl,
+        'data: ' + JSON.stringify({ choices: [{ delta: { content: '你好' } }] }) + nl,
+        'data: ' + JSON.stringify({ choices: [{ delta: { content: '，来自 OpenAI 协议。' } }] }) + nl,
+        'data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 33, prompt_tokens_details: { cached_tokens: 900 } } }) + nl,
+        'data: [DONE]' + nl
+      ];
+      const stream = new ReadableStream({ start(c) { for (const x of chunks) c.enqueue(enc.encode(x)); c.close(); } });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    return true;
+  })()`;
+  const oaResult = await evalJs(oaMock + `;
+    (async () => {
+      const input = document.getElementById('input');
+      input.value = ${JSON.stringify('用 OpenAI 协议打个招呼')};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btnSend').click();
+      await new Promise((r) => setTimeout(r, 700));
+      const assistants = [...document.querySelectorAll('#messages .msg.assistant')];
+      const last = assistants[assistants.length - 1];
+      return {
+        calls: window.__calls,
+        reply: last ? ((last.querySelector('.content') || {}).textContent || '') : '',
+        thinking: last ? [...last.querySelectorAll('.thinking .think-line')].map((el) => el.textContent) : [],
+        cacheText: document.getElementById('cacheText').textContent,
+        cacheTitle: document.getElementById('cacheBar').title
+      };
+    })()`);
+  const oaDialog = oaResult.calls.filter((c) => c.body && c.body.stream === true);
+  assert.equal(oaDialog.length, 1, '应只发一次 OpenAI 对话流式请求');
+  const oaCall = oaDialog[0];
+  assert.equal(oaCall.url, 'https://api.openai.com/v1/chat/completions', 'OpenAI 协议应请求 /chat/completions');
+  assert.equal(oaCall.headers.Authorization, 'Bearer sk-openai-test', '应使用 Bearer 鉴权');
+  assert.equal(oaCall.headers['x-api-key'], undefined, 'OpenAI 协议不应带 x-api-key');
+  assert.equal(oaCall.headers['anthropic-version'], undefined, 'OpenAI 协议不应带 anthropic-version');
+  assert.equal(oaCall.body.model, 'gpt-test-model', '应使用 OpenAI 协议下保存的模型名');
+  assert.equal(oaCall.body.stream, true);
+  assert.equal(oaCall.body.stream_options && oaCall.body.stream_options.include_usage, true, '应开启 include_usage');
+  assert.equal(oaCall.body.messages[0].role, 'system', '稳定记忆应作为首条 system 消息');
+  assert.ok(oaCall.body.messages[0].content.includes('【核心记忆】') && oaCall.body.messages[0].content.includes('用户叫我 deepseek'), 'system 应是稳定记忆卡片');
+  const oaLastUser = oaCall.body.messages[oaCall.body.messages.length - 1];
+  assert.equal(oaLastUser.role, 'user');
+  assert.ok(String(oaLastUser.content).includes('用 OpenAI 协议打个招呼'), '最后一条 user 应带上本轮提问');
+  assert.ok(!('thinking' in oaCall.body) && !('output_config' in oaCall.body), 'OpenAI 协议不应带 Anthropic 专用思考参数');
+  assert.ok(oaResult.reply.includes('你好') && oaResult.reply.includes('OpenAI 协议'), 'OpenAI 流式文本应渲染出来: ' + oaResult.reply);
+  assert.ok(oaResult.thinking.some((t) => t.includes('先想一下')), 'delta.reasoning_content 应渲染为思考内容');
+  assert.equal(oaResult.cacheText, '缓存命中 90%', 'OpenAI usage 归一化后命中率应为 900/1000，实际: ' + oaResult.cacheText);
+  assert.ok(oaResult.cacheTitle.includes('900') && oaResult.cacheTitle.includes('1000') && oaResult.cacheTitle.includes('33'), '悬停明细应包含 OpenAI 归一化后的用量: ' + oaResult.cacheTitle);
+
+  // 切回 DeepSeek 协议：各自的配置被恢复，思考档位恢复可用
+  const backUi = await evalJs(`(async () => {
+    document.getElementById('btnSettings').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const sel = document.getElementById('selectProvider');
+    sel.value = 'deepseek-anthropic';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    const form = {
+      apiKey: document.getElementById('inputApiKey').value,
+      baseUrl: document.getElementById('inputBaseUrl').value,
+      model: document.getElementById('inputModel').value,
+      effortDisabled: document.getElementById('selectEffort').disabled,
+      label: document.getElementById('labelApiKey').textContent
+    };
+    document.getElementById('btnSaveSettings').click();
+    await new Promise((r) => setTimeout(r, 80));
+    return {
+      form,
+      closed: document.getElementById('settingsOverlay').hidden,
+      effortDisabledAfter: document.getElementById('selectEffort').disabled
+    };
+  })()`);
+  assert.equal(backUi.form.apiKey, 'sk-test-123', '切回 DeepSeek 应恢复它自己的 API Key');
+  assert.equal(backUi.form.baseUrl, 'https://api.deepseek.com/anthropic', '切回 DeepSeek 应恢复它自己的 base URL');
+  assert.equal(backUi.form.model, 'deepseek-v4.1-flash', '切回 DeepSeek 应恢复它自己的模型名');
+  assert.equal(backUi.form.effortDisabled, true, '保存前主界面仍按 OpenAI 协议运行，思考档位仍在禁用');
+  assert.equal(backUi.effortDisabledAfter, false, '保存切回 Anthropic 协议后思考档位应恢复可用');
+  assert.ok(backUi.form.label.includes('DeepSeek'), 'API Key 标签应切回 DeepSeek: ' + backUi.form.label);
+  assert.equal(backUi.closed, true);
+  console.log('PASS 协议适配层（设置切换与分协议保存、OpenAI 请求构造/流式/usage 归一化、思考档位禁用）');
+
   console.log('\n端到端冒烟测试全部通过');
   exitCode = 0;
 } catch (err) {

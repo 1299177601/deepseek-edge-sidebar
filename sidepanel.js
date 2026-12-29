@@ -1,10 +1,9 @@
 (() => {
   'use strict';
 
-  const API_URL = 'https://api.deepseek.com/anthropic/v1/messages';
   const STORAGE_KEY = 'geekSidebarState';
   const SETTINGS_KEY = 'geekSidebarSettings';
-  const DEFAULT_MODEL = 'deepseek-v4.1-flash';
+  const DEFAULT_MODEL = Providers.get(Providers.DEFAULT).defaultModel;
   const DEFAULT_MAX_TOKENS = 4096;
   const MAX_CONVERSATIONS = 50;
   const MAX_PAGE_CHARS = 12000;
@@ -47,7 +46,13 @@
     historyList: $('historyList'),
     btnCloseHistory: $('btnCloseHistory'),
     settingsOverlay: $('settingsOverlay'),
+    selectProvider: $('selectProvider'),
+    labelApiKey: $('labelApiKey'),
     inputApiKey: $('inputApiKey'),
+    inputBaseUrl: $('inputBaseUrl'),
+    baseUrlHint: $('baseUrlHint'),
+    modelHint: $('modelHint'),
+    endpointValue: $('endpointValue'),
     inputModel: $('inputModel'),
     btnToggleKey: $('btnToggleKey'),
     inputShortcut: $('inputShortcut'),
@@ -58,7 +63,10 @@
   };
 
   let settings = {
+    provider: Providers.DEFAULT,
+    providers: {},
     apiKey: '',
+    baseUrl: Providers.get(Providers.DEFAULT).defaultBaseUrl,
     model: DEFAULT_MODEL,
     maxTokens: DEFAULT_MAX_TOKENS,
     pageContext: false,
@@ -83,6 +91,8 @@
   let shortcutRecording = false;
   let memoryState = MemoryCore.createDefaultState();
   let memorySaveTimer = null;
+  let providerDrafts = {};
+  let providerFormId = null;
 
   // ---------------- 基础工具 ----------------
 
@@ -228,6 +238,67 @@
     return !!pressed && pressed === shortcut;
   }
 
+  // ---------------- 接口协议（providers.js） ----------------
+
+  function activeProvider() {
+    return Providers.get(settings.provider) || Providers.get(Providers.DEFAULT);
+  }
+
+  function normalizeProviderConfig(id, raw) {
+    const p = Providers.get(id) || Providers.get(Providers.DEFAULT);
+    const r = raw && typeof raw === 'object' ? raw : {};
+    return {
+      apiKey: typeof r.apiKey === 'string' ? r.apiKey : '',
+      baseUrl: typeof r.baseUrl === 'string' && r.baseUrl.trim() ? r.baseUrl.trim() : p.defaultBaseUrl,
+      model: typeof r.model === 'string' && r.model.trim() ? r.model.trim() : p.defaultModel,
+    };
+  }
+
+  function initProviderSelect() {
+    if (!ui.selectProvider) return;
+    ui.selectProvider.textContent = '';
+    for (const p of Providers.list) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.label;
+      ui.selectProvider.appendChild(opt);
+    }
+  }
+
+  function refreshProviderEndpoint() {
+    if (!ui.endpointValue) return;
+    const p = Providers.get(ui.selectProvider && ui.selectProvider.value) || Providers.get(Providers.DEFAULT);
+    const base = (ui.inputBaseUrl && ui.inputBaseUrl.value.trim()) || p.defaultBaseUrl;
+    ui.endpointValue.textContent = p.resolveUrl(base);
+  }
+
+  function fillProviderUi(providerId) {
+    const p = Providers.get(providerId) || Providers.get(Providers.DEFAULT);
+    if (ui.selectProvider && ui.selectProvider.value !== p.id) ui.selectProvider.value = p.id;
+    if (ui.labelApiKey) {
+      ui.labelApiKey.textContent = p.id === 'deepseek-anthropic' ? 'DeepSeek API Key' : 'API Key（' + p.label + '）';
+    }
+    if (ui.inputBaseUrl) ui.inputBaseUrl.placeholder = p.defaultBaseUrl;
+    if (ui.inputModel) ui.inputModel.placeholder = p.defaultModel;
+    if (ui.modelHint) ui.modelHint.textContent = '默认 ' + p.defaultModel + '，可手动填写其他模型名（以账号实际可用为准）。';
+    if (ui.baseUrlHint) {
+      ui.baseUrlHint.textContent = '建议填接口根地址（如 ' + p.defaultBaseUrl + '），会自动补全路径；也可填完整路径。';
+    }
+    refreshProviderEndpoint();
+  }
+
+  function syncEffortUi() {
+    if (!ui.selectEffort) return;
+    const p = activeProvider();
+    ui.selectEffort.disabled = !p.supportsEffort;
+    const wrap = ui.selectEffort.closest('.effort-pick');
+    if (wrap) {
+      wrap.title = p.supportsEffort
+        ? '思考强度：越高思考越深，消耗的 token 也越多'
+        : '当前接口协议不支持思考强度设置（仅 DeepSeek Anthropic 兼容协议支持）';
+    }
+  }
+
   // ---------------- 持久化加载 ----------------
 
   async function init() {
@@ -295,9 +366,28 @@
           shortcut =
             se.screenshotShortcut === '' ? '' : validateShortcut(se.screenshotShortcut) || DEFAULT_SHORTCUT;
         }
+        // 兼容旧版存储：旧版只有顶层 apiKey / model，没有 provider / providers / baseUrl
+        const providerId = Providers.get(se.provider) ? se.provider : Providers.DEFAULT;
+        const providers = {};
+        if (se.providers && typeof se.providers === 'object') {
+          for (const id of Providers.ids()) {
+            if (se.providers[id] && typeof se.providers[id] === 'object') {
+              providers[id] = normalizeProviderConfig(id, se.providers[id]);
+            }
+          }
+        }
+        const topCfg = normalizeProviderConfig(providerId, {
+          apiKey: se.apiKey,
+          baseUrl: se.baseUrl,
+          model: se.model,
+        });
+        providers[providerId] = topCfg;
         settings = {
-          apiKey: typeof se.apiKey === 'string' ? se.apiKey : '',
-          model: typeof se.model === 'string' && se.model.trim() ? se.model.trim() : DEFAULT_MODEL,
+          provider: providerId,
+          providers,
+          apiKey: topCfg.apiKey,
+          baseUrl: topCfg.baseUrl,
+          model: topCfg.model,
           maxTokens:
             Number.isFinite(maxTokens) && maxTokens > 0
               ? Math.max(256, Math.min(32768, Math.floor(maxTokens)))
@@ -320,6 +410,7 @@
       store.activeId = store.conversations[0].id;
     }
 
+    initProviderSelect();
     ui.selectEffort.value = settings.reasoningEffort;
     bindEvents();
     MemoryUI.init({
@@ -435,6 +526,7 @@
     renderHistoryList();
     renderAttachments();
     updateContextUi();
+    syncEffortUi();
     updateCacheUi();
     updateComposerUi();
   }
@@ -823,13 +915,18 @@
   // ---------------- 设置 / 抽屉 ----------------
 
   function openSettings() {
+    providerDrafts = {};
+    providerFormId = settings.provider;
+    if (ui.selectProvider) ui.selectProvider.value = settings.provider;
     ui.inputApiKey.value = settings.apiKey;
+    if (ui.inputBaseUrl) ui.inputBaseUrl.value = settings.baseUrl || activeProvider().defaultBaseUrl;
     ui.inputModel.value = settings.model;
     ui.inputShortcut.value = settings.screenshotShortcut || '';
     shortcutRecording = false;
     ui.inputShortcut.classList.remove('recording');
     ui.inputApiKey.type = 'password';
     ui.btnToggleKey.textContent = '显示';
+    fillProviderUi(settings.provider);
     ui.settingsOverlay.hidden = false;
     setTimeout(() => ui.inputApiKey.focus(), 30);
   }
@@ -837,6 +934,8 @@
   function closeSettings() {
     shortcutRecording = false;
     ui.inputShortcut.classList.remove('recording');
+    providerDrafts = {};
+    providerFormId = null;
     ui.settingsOverlay.hidden = true;
   }
 
@@ -850,16 +949,54 @@
   }
 
   function saveSettingsFromUI() {
+    const providerId =
+      ui.selectProvider && Providers.get(ui.selectProvider.value) ? ui.selectProvider.value : settings.provider;
+    const provider = Providers.get(providerId) || Providers.get(Providers.DEFAULT);
     const apiKey = ui.inputApiKey.value.trim();
-    const model = ui.inputModel.value.trim() || DEFAULT_MODEL;
+    const baseUrl = (ui.inputBaseUrl && ui.inputBaseUrl.value.trim()) || provider.defaultBaseUrl;
+    const model = ui.inputModel.value.trim() || provider.defaultModel;
     const rawShortcut = ui.inputShortcut.value.trim();
     const screenshotShortcut = rawShortcut === '' ? '' : validateShortcut(rawShortcut) || DEFAULT_SHORTCUT;
-    settings = { ...settings, apiKey, model, screenshotShortcut };
+    // 把切换协议时暂存的草稿（未保存的输入）一起并入各协议的配置
+    const providers = { ...(settings.providers || {}) };
+    for (const id of Object.keys(providerDrafts)) {
+      if (Providers.get(id)) providers[id] = normalizeProviderConfig(id, providerDrafts[id]);
+    }
+    providers[providerId] = { apiKey, baseUrl, model };
+    settings = { ...settings, provider: providerId, providers, apiKey, baseUrl, model, screenshotShortcut };
     persistSettings();
     ui.modelBadge.textContent = model;
+    syncEffortUi();
     updateContextUi();
     closeSettings();
     showToast(apiKey ? '设置已保存' : '已保存（API Key 为空）');
+  }
+
+  // 设置弹窗里切换接口协议：把当前表单暂存到旧协议的草稿，再载入新协议的草稿/已保存配置/默认值。
+  // 点「保存」之前不会改动正在生效的 settings.provider。
+  function onProviderSelectChange() {
+    const nextId = ui.selectProvider.value;
+    const nextProvider = Providers.get(nextId);
+    if (!nextProvider) {
+      fillProviderUi(providerFormId || settings.provider);
+      return;
+    }
+    const prevId = providerFormId || settings.provider;
+    const prevProvider = Providers.get(prevId);
+    if (prevProvider && prevProvider.id !== nextId) {
+      providerDrafts[prevId] = {
+        apiKey: ui.inputApiKey.value.trim(),
+        baseUrl: (ui.inputBaseUrl && ui.inputBaseUrl.value.trim()) || prevProvider.defaultBaseUrl,
+        model: ui.inputModel.value.trim() || prevProvider.defaultModel,
+      };
+    }
+    const recalled = providerDrafts[nextId] || (settings.providers && settings.providers[nextId]) || null;
+    const cfg = normalizeProviderConfig(nextId, recalled || {});
+    ui.inputApiKey.value = cfg.apiKey;
+    if (ui.inputBaseUrl) ui.inputBaseUrl.value = cfg.baseUrl;
+    ui.inputModel.value = cfg.model || nextProvider.defaultModel;
+    providerFormId = nextId;
+    fillProviderUi(nextId);
   }
 
   function openHistory() {
@@ -1066,29 +1203,24 @@
     const prompt = MemoryCore.buildSummaryPrompt(conv.messages);
     if (!prompt) return;
     try {
-      const resp = await fetch(API_URL, {
+      const provider = activeProvider();
+      const req = provider.buildRequest({
+        apiKey: settings.apiKey,
+        baseUrl: settings.baseUrl,
+        model: settings.model || provider.defaultModel,
+        maxTokens: 512,
+        system: prompt.system,
+        messages: [{ role: 'user', content: prompt.user }],
+        stream: false,
+      });
+      const resp = await fetch(req.url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': settings.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: settings.model || DEFAULT_MODEL,
-          max_tokens: 512,
-          system: prompt.system,
-          messages: [{ role: 'user', content: prompt.user }],
-        }),
+        headers: req.headers,
+        body: JSON.stringify(req.body),
       });
       if (!resp.ok) return;
       const data = await resp.json();
-      const text = Array.isArray(data.content)
-        ? data.content
-            .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-            .map((b) => b.text)
-            .join('\n')
-            .trim()
-        : '';
+      const text = provider.extractTextFromResponse(data);
       if (!text) return;
       const res = MemoryCore.addEntry(memoryState, {
         type: 'diary',
@@ -1110,41 +1242,27 @@
 
   // ---------------- 聊天与流式 ----------------
 
-  function handleAnthropicEvent(evt, msg) {
-    switch (evt.type) {
-      case 'message_start': {
-        if (evt.message && evt.message.usage) {
-          msg.usage = normalizeUsage(evt.message.usage, msg.usage);
-          updateCacheUi();
-        }
-        break;
+  /**
+   * 把一条 SSE JSON 事件交给当前协议适配器归一化成统一事件，再落到消息上。
+   * 返回错误信息（没有错误返回 null）。usage 用 Anthropic 风格字段，normalizeUsage 负责合并。
+   */
+  function handleProviderEvent(provider, evt, msg) {
+    let errorMessage = null;
+    const events = provider.parseEvent(evt);
+    for (const e of events) {
+      if (!e) continue;
+      if (e.kind === 'error') {
+        errorMessage = e.message || '接口返回错误';
+      } else if (e.kind === 'text' && typeof e.text === 'string') {
+        msg.content += e.text;
+      } else if (e.kind === 'thinking' && typeof e.text === 'string') {
+        msg.thinking += e.text;
+      } else if (e.kind === 'usage' && e.usage) {
+        msg.usage = normalizeUsage(e.usage, msg.usage);
+        updateCacheUi();
       }
-      case 'message_delta': {
-        if (evt.usage) {
-          msg.usage = normalizeUsage(evt.usage, msg.usage);
-          updateCacheUi();
-        }
-        break;
-      }
-      case 'content_block_start': {
-        const block = evt.content_block;
-        if (block && block.type === 'text' && typeof block.text === 'string') msg.content += block.text;
-        if (block && block.type === 'thinking' && typeof block.thinking === 'string') msg.thinking += block.thinking;
-        break;
-      }
-      case 'content_block_delta': {
-        const delta = evt.delta;
-        if (!delta) break;
-        if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-          msg.content += delta.text;
-        } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-          msg.thinking += delta.thinking;
-        }
-        break;
-      }
-      default:
-        break;
     }
+    return errorMessage;
   }
 
   async function sendMessage() {
@@ -1154,7 +1272,7 @@
     const hasImages = pendingImages.length > 0;
     if (!typedText && !manualContext && !hasImages) return;
     if (!settings.apiKey) {
-      showToast('请先在设置中填写 DeepSeek API Key');
+      showToast('请先在设置中填写 API Key');
       openSettings();
       return;
     }
@@ -1264,16 +1382,11 @@
         .map((m) => ContentBuilder.toApiMessage(m))
         .filter((m) => m);
 
-      const body = {
-        model: settings.model || DEFAULT_MODEL,
-        max_tokens: settings.maxTokens || DEFAULT_MAX_TOKENS,
-        stream: true,
-        messages: historyMessages,
-      };
       // 缓存友好：system 只放稳定卡片；会变的【当前状态】/【相关记忆】附加到当轮用户消息末尾，且不写回历史
+      let stableSystem = '';
       try {
         const stableCard = MemoryCore.buildStableCard(memoryState);
-        if (stableCard) body.system = stableCard;
+        if (stableCard) stableSystem = stableCard;
         const lastUser = [...conv.messages].reverse().find((m) => m && m.role === 'user');
         const dynamicContext = MemoryCore.buildDynamicContext(memoryState, {
           query: lastUser && typeof lastUser.content === 'string' ? lastUser.content : '',
@@ -1286,22 +1399,23 @@
       memoryState.stats.turnCount = (Number(memoryState.stats.turnCount) || 0) + 1;
       saveMemorySoon();
 
+      const provider = activeProvider();
       const effort = EFFORTS.includes(settings.reasoningEffort) ? settings.reasoningEffort : DEFAULT_EFFORT;
-      if (effort === 'off') {
-        body.thinking = { type: 'disabled' };
-      } else {
-        body.thinking = { type: 'enabled' };
-        body.output_config = { effort };
-      }
+      const req = provider.buildRequest({
+        apiKey: settings.apiKey,
+        baseUrl: settings.baseUrl,
+        model: settings.model || provider.defaultModel,
+        messages: historyMessages,
+        system: stableSystem || undefined,
+        maxTokens: settings.maxTokens || DEFAULT_MAX_TOKENS,
+        effort: provider.supportsEffort ? effort : undefined,
+        stream: true,
+      });
 
-      const resp = await fetch(API_URL, {
+      const resp = await fetch(req.url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': settings.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify(body),
+        headers: req.headers,
+        body: JSON.stringify(req.body),
         signal: abortController.signal,
       });
 
@@ -1327,11 +1441,8 @@
 
       const parser = createSseParser((evt) => {
         if (evt.type === '__done__') return;
-        if (evt.type === 'error') {
-          apiError = new Error(evt.error && evt.error.message ? evt.error.message : '接口返回错误');
-          return;
-        }
-        handleAnthropicEvent(evt, assistantMsg);
+        const eventError = handleProviderEvent(provider, evt, assistantMsg);
+        if (eventError) apiError = new Error(eventError);
       });
 
       let lastSave = 0;
@@ -1447,6 +1558,8 @@
     });
 
     ui.btnSaveSettings.addEventListener('click', saveSettingsFromUI);
+    if (ui.selectProvider) ui.selectProvider.addEventListener('change', onProviderSelectChange);
+    if (ui.inputBaseUrl) ui.inputBaseUrl.addEventListener('input', refreshProviderEndpoint);
 
     ui.inputShortcut.addEventListener('focus', () => {
       shortcutRecording = true;

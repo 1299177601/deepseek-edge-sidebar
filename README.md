@@ -1,6 +1,6 @@
 # DeepSeek Edge Sidebar
 
-Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建），接入 DeepSeek 的 Anthropic 兼容端点。支持 SSE 流式输出、本地会话历史、清空会话、读取当前网页、快捷键截图提问、思考强度选择、内置跨会话记忆与缓存命中率显示。
+Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建），默认接入 DeepSeek 的 Anthropic 兼容端点，也支持 OpenAI 兼容接口（ChatGPT 等）；协议适配层可扩展。支持 SSE 流式输出、本地会话历史、清空会话、读取当前网页、快捷键截图提问、思考强度选择、内置跨会话记忆与缓存命中率显示。
 
 ## 这个项目给谁用
 
@@ -9,7 +9,7 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
 **适合：**
 - 带自己 DeepSeek API Key、想在浏览器里随手提问的个人用户——开发者、写作者、做研究的人。
 - 想二次开发的人：纯 HTML / JS / CSS、无依赖、有单元测试，换模型端点、改界面、调记忆策略都省事。
-- 把代码当学习样本的开发者：MV3 侧边栏、Anthropic 兼容 SSE 流式解析、IndexedDB 记忆、缓存前缀处理都拆成了可读、可单测的模块。
+- 把代码当学习样本的开发者：MV3 侧边栏、Anthropic / OpenAI 兼容 SSE 流式解析、协议适配层、IndexedDB 记忆、缓存前缀处理都拆成了可读、可单测的模块。
 
 **不适合 / 不打算做：**
 - Anthropic, PBC 及其关联方——许可证已排除。
@@ -18,11 +18,12 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
 ## 功能（MVP）
 
 - 侧边栏聊天面板：Enter 发送，Shift+Enter 换行，长文本自动增高
-- SSE 流式输出（Anthropic Messages 事件：`content_block_delta` / `text_delta`）
+- SSE 流式输出（Anthropic Messages 事件，或 OpenAI Chat Completions 事件；由协议适配器归一化）
 - 停止生成（流式时发送按钮变为停止）
 - 模型可配：默认 `deepseek-v4.1-flash`，可在设置里改成其他模型名
+- 多协议适配：设置里可切换「接口协议」——DeepSeek（Anthropic 兼容，默认）或 OpenAI 兼容（ChatGPT 等）；每个协议各自保存 API Key / Base URL / 模型名。新增协议只需在 `providers.js` 注册一个适配器（见 [CONTRIBUTING.md](CONTRIBUTING.md)）
 - 若模型返回 thinking 块，会以可折叠“思考过程”展示；展开时文字逐行淡入（每行延迟 35ms），流式期间实时追加；回复完成后自动折叠
-- 思考强度：输入框下方“思考”下拉可选 关闭 / 低 / 高 / 最高（默认 高）。关闭时发送 `thinking: {type: "disabled"}`，其余发送 `thinking: {type: "enabled"}` + `output_config: {effort: "low" | "high" | "max"}`
+- 思考强度：输入框下方“思考”下拉可选 关闭 / 低 / 高 / 最高（默认 高），仅在 DeepSeek（Anthropic 兼容）协议下可用。关闭时发送 `thinking: {type: "disabled"}`，其余发送 `thinking: {type: "enabled"}` + `output_config: {effort: "low" | "high" | "max"}`；OpenAI 兼容协议下该下拉禁用、不发送这些字段
 - 缓存命中率显示：输入框上方（“读取页面 / 读一次 / 截图”工具条与输入框之间）显示最近一次回复的输入 token 缓存命中率，如“缓存命中 98%”，悬停可看命中 / 总输入 / 输出 tokens。数值来自服务端流式 `usage`（`message_start` 与 `message_delta.usage` 合并），随消息保存在本地历史里，切换会话时按该会话最近一条回复显示；还没有数据时显示“缓存命中 —”
 - 等待回复时显示三个点依次放大缩小的波浪动画
 - 本地会话历史：新建会话、切换会话、删除会话，最多保留 50 条
@@ -60,20 +61,35 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
 
 点击侧边栏右上角设置图标（滑杆图标）：
 
-- **DeepSeek API Key**：`sk-...`，保存到 `chrome.storage.local`，仅本机可见
-- **模型**：默认 `deepseek-v4.1-flash`，切换 reasoner 时在此填写对应模型名即可
+- **接口协议**：可选 `DeepSeek（Anthropic 兼容）`（默认）或 `OpenAI 兼容（ChatGPT 等）`。切换时表单会换成该协议自己的 API Key / Base URL / 模型名；点「保存」后才生效（未保存前主界面仍按原协议运行），各协议的配置分别保存在 `chrome.storage.local`
+- **API Key**：`sk-...`，按协议分别保存，仅本机可见
+- **Base URL**：可填接口根地址（扩展自动补全路径），也可直接填完整路径。默认值：DeepSeek（Anthropic 兼容）`https://api.deepseek.com/anthropic`；OpenAI 兼容 `https://api.openai.com/v1`
+- **模型**：默认 `deepseek-v4.1-flash`；OpenAI 协议默认占位为 `gpt-4o-mini`（以账号实际可用为准）。要换模型在设置里填模型名即可
 - **截图快捷键**：点击输入框后按组合键录制；Esc 取消，Backspace 清空为禁用
+- 设置里「请求地址」会实时显示补全后的完整请求地址
 
-接口固定为：
+请求格式由当前协议决定。
 
-```
+**DeepSeek（Anthropic 兼容）**：
+
+```http
 POST https://api.deepseek.com/anthropic/v1/messages
 Content-Type: application/json
 x-api-key: <你的 API Key>
 anthropic-version: 2023-06-01
 ```
 
-请求体：`{ model, max_tokens: 4096, stream: true, messages, system?, thinking?, output_config? }`
+请求体：`{ model, max_tokens: 4096, stream: true, messages, system?, thinking?, output_config? }`。
+
+**OpenAI 兼容（ChatGPT 等）**：
+
+```http
+POST https://api.openai.com/v1/chat/completions
+Content-Type: application/json
+Authorization: Bearer <你的 API Key>
+```
+
+请求体：`{ model, messages, max_completion_tokens?, stream: true, stream_options: { include_usage: true } }`。`system` 作为首条 system 消息；图片转成 `image_url`（data URL）；思考强度下拉在此协议下禁用，不发送 Anthropic 专用字段。流式响应按 `choices[0].delta.content` / `delta.reasoning_content` / `usage` 解析，并归一化成与 Anthropic 相同的 usage 字段用于缓存命中率显示。
 
 网页上下文以用户消息的附加文本块发送（结构见 `content-builder.js` 的 `buildPageText`）；截图以 base64 图片块发送：
 
@@ -97,6 +113,7 @@ edge-ai-sidebar/
 ├─ sidepanel.html         侧边栏页面（聊天区 + 历史抽屉 + 设置弹窗）
 ├─ sidepanel.css          样式（浅色/深色自适应）
 ├─ sidepanel.js           聊天、SSE 流式、会话历史、设置、网页读取、截图、快捷键、记忆注入与自动摘要
+├─ providers.js           协议适配层：DeepSeek Anthropic 兼容 / OpenAI 兼容（请求构造、SSE 归一化、usage 归一化）
 ├─ content-builder.js     网页文本与图片消息构造（纯函数，可单测）
 ├─ sse-parser.js          SSE 分块解析器（纯函数，可单测）
 ├─ memory-core.js         记忆核心逻辑（纯函数：状态归一化、卡片/条目/候选/检索/注入/摘要提示词/导入导出）
@@ -107,6 +124,8 @@ edge-ai-sidebar/
 ├─ test/sse-parser.test.js 解析器测试
 ├─ test/content-builder.test.js 内容构造测试
 ├─ test/memory-core.test.js 记忆核心逻辑单测
+├─ test/providers.test.js 协议适配层单测
+├─ CONTRIBUTING.md        贡献指南（含“如何新增一个接口协议”）
 └─ test/edge-cdp.test.mjs  端到端冒烟测试（无头 Edge + Chrome DevTools Protocol）
 ```
 
@@ -118,16 +137,22 @@ edge-ai-sidebar/
 node test/sse-parser.test.js
 node test/content-builder.test.js
 node test/memory-core.test.js
+node test/providers.test.js
 node --check sidepanel.js
 node --check background.js
 node --check content-builder.js
 node --check memory-core.js
 node --check memory-store.js
 node --check memory-ui.js
+node --check providers.js
 node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到端冒烟，需要 Edge 在默认安装路径
 ```
 
-`test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化，共 21 项，不会消耗真实 API Key。
+`test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化、协议适配层（设置里切换 OpenAI 兼容协议、分协议保存、OpenAI 请求构造 / 流式 / usage 归一化、思考档位禁用），共 22 项，不会消耗真实 API Key。
+
+## 参与贡献
+
+欢迎 fork 与 pull request。想加新的接口协议（Gemini 等）？见 [CONTRIBUTING.md](CONTRIBUTING.md)：在 `providers.js` 里写一个适配器并注册到 `Providers.list`，设置里的协议下拉会自动出现，侧边栏其余部分不用改。
 
 ## 说明与限制
 
@@ -137,10 +162,10 @@ node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到�
 - 网页读取需要扩展被授予“在所有网站读取数据”的权限（`host_permissions: <all_urls>`）；Edge 内置页面（`edge://`、扩展商店等）无法读取，会给出提示。网页正文只取当前可见标签页的 `article` / `main` / `body` 纯文本，不注入页面、不修改页面。
 - 图片截图需要扩展的“读取和更改所有网站上的数据”权限；对 Edge 内置页面截图同样会失败，会给出提示。
 - 快捷键是页面内捕获的 keydown，不是系统级 `chrome.commands`：侧边栏作为扩展页面常驻，网页获得焦点时按 `Ctrl+Shift+Y` 也能触发截图（前提是该网页没有抢占同一快捷键）。
-- 思考强度按 Anthropic 兼容端点的 `thinking` + `output_config.effort` 字段发送；不同模型对字段的支持可能有差异，如接口报错请把错误信息发给开发者。
-- 模型名默认 `deepseek-v4.1-flash`；如果接口返回模型不支持或 404，在设置里改成账号可用的模型名（如 `deepseek-flash` / `deepseek-v4-pro`）即可。
+- 思考强度按 Anthropic 兼容端点的 `thinking` + `output_config.effort` 字段发送（仅 DeepSeek 协议支持）；不同模型对字段的支持可能有差异，如接口报错请把错误信息发给开发者。
+- 模型名默认 `deepseek-v4.1-flash`（OpenAI 协议占位 `gpt-4o-mini`）；如果接口返回模型不支持或 404，在设置里改成账号可用的模型名即可。
 - 记忆注入会把稳定卡片作为 `system`、当轮状态与相关条目作为附加文本块随请求发给 DeepSeek（这是“跨对话记得”的方式）；不想发就关闭「对话中注入记忆」或清空卡片。
-- 缓存命中率由服务端 `usage` 算出（`cache_read_input_tokens / 总输入`，总输入 = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`）。DeepSeek 的 Anthropic 兼容端点会忽略 `cache_control`，缓存位置不由扩展控制；这里只做“前缀稳定”（卡片进 system，动态记忆不进 system 也不进历史）让命中更容易发生。改动记忆卡片、切换模型或思考强度都可能降低命中率；首次请求通常显示 0% 或取决于服务端是否返回该字段。
+- 缓存命中率由服务端 `usage` 算出（`cache_read_input_tokens / 总输入`，总输入 = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`）。OpenAI 兼容协议下会把 `usage.prompt_tokens_details.cached_tokens`（或 DeepSeek 的 `prompt_cache_hit_tokens`）归一化为 `cache_read_input_tokens`，`prompt_tokens - cached` 作为 `input_tokens`。DeepSeek 的 Anthropic 兼容端点会忽略 `cache_control`，缓存位置不由扩展控制；这里只做“前缀稳定”（卡片进 system，动态记忆不进 system 也不进历史）让命中更容易发生。改动记忆卡片、切换模型或思考强度都可能降低命中率；首次请求通常显示 0% 或取决于服务端是否返回该字段。
 - 记忆数据只存在本机 IndexedDB；卸载扩展、清除浏览器数据或换 profile 会丢失，可在记忆面板「数据」页导出 JSON 备份。
 - 候选扫描是本地关键词规则（不是模型判断），漏扫或误扫可以在候选页忽略；只有「自动摘要」会额外调用模型并消耗 token。
 - 自动摘要按轮次计数触发（所有会话累计），每轮只可能生成一条摘要，来源记为会话标题。
@@ -149,7 +174,7 @@ node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到�
 ## 隐私与数据
 
 - API Key、会话历史、设置只保存在本机浏览器的 `chrome.storage.local`；记忆数据只保存在本机 `IndexedDB`。
-- 扩展没有任何统计或遥测。唯一的网络请求是发往 `https://api.deepseek.com` 的对话请求，内容包含你的消息，以及（开启或触发时）记忆注入、当前网页正文与截图。
+- 扩展没有任何统计或遥测。网络请求只会发往你在设置里配置的接口地址（默认 `https://api.deepseek.com`；切换到 OpenAI 兼容协议则为对应 Base URL），内容包含你的消息，以及（开启或触发时）记忆注入、当前网页正文与截图；自动摘要开启时会额外发送一条摘要请求。
 - 密钥不写在代码里，由使用者自己在设置页填写；全部代码都在本仓库中，可直接审查。
 
 ## 许可证
