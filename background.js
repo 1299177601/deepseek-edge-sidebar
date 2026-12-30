@@ -144,7 +144,7 @@ async function sendToOffscreen(payload, { attempts = 25, delayMs = 120 } = {}) {
       if (res && res.ok === false) {
         throw new Error(res.error || '离屏文档处理失败');
       }
-      lastErr = new Error('离屏文档未返回有效结果');
+      lastErr = new Error('离屏文档未返回有效结果（offscreen 页面可能加载失败，或没有注册消息监听器）');
     } catch (err) {
       lastErr = err;
       const message = String((err && err.message) || err);

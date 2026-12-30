@@ -149,6 +149,74 @@ function syncRuntimeConfig() {
   historyCount = clampNumber(config.historyCount, 0, 5, DEFAULT_CONFIG.historyCount);
 }
 
+// ---------------------------------------------------------------------------
+// 消息入口：放在顶层靠前的位置，保证即使后面某段初始化代码出问题，
+// 监听器也已经注册，能把真实错误通过 sendResponse 回给 background。
+// （函数声明会提升；DEFAULT_CONFIG 等 const 已在上面初始化完毕。）
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return;
+  if (sender && sender.id && sender.id !== chrome.runtime.id) return;
+
+  if (msg.type === 'radio:ping') {
+    try {
+      sendResponse({ ok: true, pong: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  if (msg.type === 'radio:offscreen-start') {
+    enqueueControl(() => startCapture(msg.streamId))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        const error = String((err && err.message) || err);
+        try {
+          sendResponse({ ok: false, error });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
+  if (msg.type === 'radio:offscreen-stop') {
+    enqueueControl(() => cleanupCapture(msg.reason || 'stop'))
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => {
+        try {
+          sendResponse({ ok: true });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
+  if (msg.type === 'radio:set-threshold') {
+    const value = Number(msg.value);
+    if (Number.isFinite(value)) thresholdDb = clampNumber(value, -90, -10, thresholdDb);
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  if (msg.type === 'radio:clear-subtitles') {
+    clearSubtitles();
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+});
+
 const ready = (async () => {
   await loadConfig();
   try {
@@ -824,59 +892,3 @@ function clearSubtitles() {
   persistSubtitles();
   broadcast({ type: 'radio:subtitles-cleared' });
 }
-
-// ---------------------------------------------------------------------------
-// 消息入口
-// ---------------------------------------------------------------------------
-
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || typeof msg !== 'object') return;
-
-  if (msg.type === 'radio:offscreen-start') {
-    enqueueControl(() => startCapture(msg.streamId))
-      .then(() => sendResponse({ ok: true }))
-      .catch((err) => {
-        const error = String((err && err.message) || err);
-        try {
-          sendResponse({ ok: false, error });
-        } catch (e) {
-          /* ignore */
-        }
-      });
-    return true;
-  }
-
-  if (msg.type === 'radio:offscreen-stop') {
-    enqueueControl(() => cleanupCapture(msg.reason || 'stop'))
-      .then(() => sendResponse({ ok: true }))
-      .catch(() => {
-        try {
-          sendResponse({ ok: true });
-        } catch (e) {
-          /* ignore */
-        }
-      });
-    return true;
-  }
-
-  if (msg.type === 'radio:set-threshold') {
-    const value = Number(msg.value);
-    if (Number.isFinite(value)) thresholdDb = clampNumber(value, -90, -10, thresholdDb);
-    try {
-      sendResponse({ ok: true });
-    } catch (e) {
-      /* ignore */
-    }
-    return;
-  }
-
-  if (msg.type === 'radio:clear-subtitles') {
-    clearSubtitles();
-    try {
-      sendResponse({ ok: true });
-    } catch (e) {
-      /* ignore */
-    }
-    return;
-  }
-});
