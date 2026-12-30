@@ -1,18 +1,29 @@
 // background.js — MV3 Service Worker
 // 职责：
-//   1) 点击工具栏图标时打开侧边栏（setPanelBehavior）；
+//   1) 点击工具栏图标时打开侧边栏（action.onClicked → sidePanel.open，同时授予当前标签页 activeTab）；
 //   2) 电台实时翻译：创建/关闭 offscreen 文档、转发启动/停止命令、维护捕获状态与标签页生命周期。
 
 // ---------- 主侧栏：点击工具栏图标打开侧边栏 ----------
-const enablePanelOnActionClick = () => {
+// 不用 setPanelBehavior({openPanelOnActionClick:true}) 的隐式自动打开：显式在 onClicked 里打开侧栏，
+// 点击图标既会打开（或聚焦）侧栏，又把 activeTab 授予当前标签页——tabCapture 需要这个授权。
+function disableAutoPanelOnActionClick() {
   try {
-    const result = chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    const result = chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
     if (result && typeof result.catch === 'function') result.catch(() => {});
   } catch (_) {
     // 旧版 Chromium 不支持该行为设置时忽略
   }
-};
-enablePanelOnActionClick();
+}
+disableAutoPanelOnActionClick();
+
+chrome.action.onClicked.addListener((tab) => {
+  try {
+    const result = chrome.sidePanel.open({ windowId: tab.windowId });
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch (_) {
+    /* ignore */
+  }
+});
 
 // ---------- 电台实时翻译 ----------
 const OFFSCREEN_PATH = 'radio-offscreen.html';
@@ -165,7 +176,7 @@ async function startCapture({ streamId: providedStreamId, tabId, tabTitle }) {
       const message =
         '无法捕获目标标签页：' +
         ((err && err.message) || String(err)) +
-        '。请先在要翻译的标签页点击扩展图标（授予调用权限），确认页面正在播放声音后重试；浏览器需为 Chrome / Edge 116 及以上。';
+        '。请先关闭本侧栏，在要翻译的标签页点工具栏上的扩展图标（图标不在工具栏时：点地址栏旁的「扩展」拼图菜单 → DeepSeek Edge Sidebar）重新打开本侧栏；这一步会授予当前标签页 activeTab，然后直接点「开始监听」。也请确认页面正在播放声音；浏览器需为 Chrome / Edge 116 及以上。';
       await writeState({ status: 'error', error: message, tabId: null, tabTitle: null, startedAt: null });
       return;
     }
@@ -262,5 +273,5 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onInstalled.addListener(() => {
   // 每次安装 / 更新后重置状态，避免残留“捕获中”。
   writeState({ ...DEFAULT_STATE }).catch(() => {});
-  enablePanelOnActionClick();
+  disableAutoPanelOnActionClick();
 });

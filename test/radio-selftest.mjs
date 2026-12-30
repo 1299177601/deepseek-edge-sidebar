@@ -214,7 +214,7 @@ const bgCtx = {
       }
     },
     action: { onClicked: { addListener: () => {} } },
-    sidePanel: { open: async () => {} },
+    sidePanel: { open: async () => {}, setPanelBehavior: async () => {} },
     tabCapture: {
       getMediaStreamId: async ({ targetTabId }) => {
         if (targetTabId !== 7) throw new Error('Extension has not been invoked for the current page');

@@ -190,7 +190,7 @@ node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到�
 - 候选扫描是本地关键词规则（不是模型判断），漏扫或误扫可以在候选页忽略；只有「自动摘要」会额外调用模型并消耗 token。
 - 自动摘要按轮次计数触发（所有会话累计），每轮只可能生成一条摘要，来源记为会话标题。
 - 后续可扩展：划词提问（`contextMenus` / 右键菜单）、多标签页内容读取、Markdown 渲染、选中历史会话继续、模型下拉预设。
-- 电台翻译需要 Chrome / Edge **116+**（offscreen document、sidePanel 与 `chrome.tabCapture.getMediaStreamId`）。侧边栏由点击工具栏图标打开（`setPanelBehavior({openPanelOnActionClick:true})`），**当前窗口的活动标签页**就是收音目标，因此要先在要翻译的标签页点扩展图标授予 `activeTab` 权限，再在侧栏点顶栏无线电图标 → 「开始监听」。捕获中切换标签页不会自动换源；停止后在目标页重新开始即可。
+- 电台翻译需要 Chrome / Edge **116+**（offscreen document、sidePanel 与 `chrome.tabCapture.getMediaStreamId`）。侧边栏由点击工具栏图标打开（`action.onClicked` → `chrome.sidePanel.open`），**当前窗口的活动标签页**就是收音目标，因此要先在要翻译的标签页点扩展图标（图标不在工具栏时：点地址栏旁的「扩展」拼图菜单 → DeepSeek Edge Sidebar）授予 `activeTab` 权限，再在侧栏点顶栏无线电图标 → 「开始监听」。捕获中切换标签页不会自动换源；停止后在目标页重新开始即可。
 - 只能抓取普通网页 / 可注入页面的标签页；`edge://`、扩展页、商店等内置页面不能捕获。标签页必须正在发声，否则拿不到音频流。侧边栏页面自身被捕获时可能是静音的（音频在 offscreen 中播放）。
 - 本地 Whisper 接口需要返回 `{"text": "..."}` 的 OpenAI 兼容格式；默认 `small` 是英文模型。转写请求从 offscreen 发出，`host_permissions` 默认只覆盖 `127.0.0.1`、`localhost` 与 `api.deepseek.com`；若把 ASR 或 DeepSeek 地址改到别的主机，会弹出权限申请，拒绝则请求失败。
 - 术语解读是「辅助理解」：10-code 在不同警局含义不同，翻译结果仅供参考，不能作为执法或行动依据；工具只做英文 → 中文，不自动翻译中文输入。
