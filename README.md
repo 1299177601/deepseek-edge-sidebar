@@ -53,7 +53,7 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
   - offscreen 内用 Web Audio Analyser 按 150ms 采样做 VAD：能量超过底噪阈值（侧栏滑块 -70～-20 dB，默认 -40 dB，实时生效）后进入说话状态，静音持续 1.2s（可配 0.6～3s）后用 MediaRecorder 打包 webm/opus 分片；电平表显示实时 dB 与阈值线
   - 切段模式可在面板顶部切换：**电台模式**（上面的静音触发逻辑，默认）与**视频模式**（按固定时长窗口切段，时长可配 3–60 秒，默认 10 秒；不依赖静音，但窗口内基本低于阈值、没有人声时会自动跳过不送转写）；两种模式共用同一个电平阈值与电平表，适合连续讲话的视频/播客类音频
   - 视频模式做重叠与衔接：相邻窗口重叠约 1 秒（上一窗口尾部 4 个 250ms 分片放进下一段开头，每段仍是 header + cluster 的合法 WebM）；转写时把上一段尾部文本作为 Whisper 的 `prompt` 字段，转写后自动去掉当前段开头与上一段结尾重复的词（忽略大小写与标点，至少 2 个词完全重合才删；整段都是重复则跳过不显示）
-  - 分片发到本地 Whisper 兼容接口（默认 `http://127.0.0.1:8000/v1/audio/transcriptions`，模型默认 `small`，URL 与模型名可配）转写为英文；转写按原顺序合并，乱序返回的片段自动丢弃或按序拼接
+  - 分片发到本地 Whisper 兼容接口（默认 `http://127.0.0.1:8010/v1/audio/transcriptions`，模型默认 `small`，URL 与模型名可配）转写为英文；转写按原顺序合并，乱序返回的片段自动丢弃或按序拼接。默认端口用 8010 而非 8000，是因为本机 8000 上 whisper 的 `127.0.0.1` 监听与文明6 MCP（`civ_mcp`）的 `0.0.0.0` 监听重叠，浏览器请求偶发被 civ_mcp 接走返回 404；已保存的旧默认 8000 地址会在扩展加载时自动迁到 8010 并写回存储，用户自定义的其他地址不受影响
   - 调用 DeepSeek（默认 `https://api.deepseek.com/chat/completions`，模型默认 `deepseek-chat`）把英文调度文本翻译成自然中文，并带上最近 1–4 条（默认 2 条）英文历史作为上下文；内置美国警用无线电术语解读（10-codes、Code 1/2/3、BOLO 等），译文下方可展开「术语解读」
   - 字幕区滚动展示英文原文 + 中文译文；顶栏可清空当前字幕
   - 所有配置持久化在 `chrome.storage.local`（键名 `radioAsrUrl`、`radioAsrModel`、`radioDeepseekUrl`、`radioDeepseekKey`、`radioDeepseekModel`、`radioThresholdDb`、`radioSilenceMs`、`radioHistoryCount`、`radioSegmentMode`、`radioFixedSegmentMs`）；DeepSeek Key 可单独填，留空时复用主设置里 DeepSeek（Anthropic 兼容）协议的 Key，不复制到电台存储

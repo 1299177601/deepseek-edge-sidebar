@@ -426,6 +426,23 @@ check('offscreen: config maps radioStorage keys; runtime override only accepts k
   const ov = JSON.parse(runInOff('JSON.stringify(pickRuntimeOverride({ deepseekKey: "sk-xyz", evil: 1 }))'));
   assert.equal(ov.deepseekKey, 'sk-xyz');
   assert.equal(ov.evil, undefined);
+  // 端口迁移：旧默认 8000 自动迁到 8010；用户自定义的其他地址不动；旧侧栏传来的 override 也迁移。
+  const migrated = JSON.parse(
+    runInOff(
+      'JSON.stringify(pickConfigFromStorage({ radioAsrUrl: "http://127.0.0.1:8000/v1/audio/transcriptions" }))'
+    )
+  );
+  assert.equal(migrated.asrUrl, 'http://127.0.0.1:8010/v1/audio/transcriptions');
+  const custom = JSON.parse(
+    runInOff(
+      'JSON.stringify(pickConfigFromStorage({ radioAsrUrl: "http://127.0.0.1:9999/v1/audio/transcriptions" }))'
+    )
+  );
+  assert.equal(custom.asrUrl, 'http://127.0.0.1:9999/v1/audio/transcriptions');
+  const ovm = JSON.parse(
+    runInOff('JSON.stringify(pickRuntimeOverride({ asrUrl: "http://127.0.0.1:8000/v1/audio/transcriptions" }))')
+  );
+  assert.equal(ovm.asrUrl, 'http://127.0.0.1:8010/v1/audio/transcriptions');
 });
 
 check('sidepanel: every id used via $() exists in sidepanel.html', () => {

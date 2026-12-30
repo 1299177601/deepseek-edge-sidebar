@@ -12,8 +12,13 @@ const TERM_DATA =
     disclaimer: ''
   };
 
+const DEFAULT_ASR_URL = 'http://127.0.0.1:8010/v1/audio/transcriptions';
+// 旧默认地址：8000 上 whisper 的 127.0.0.1 监听与 civ_mcp 的 0.0.0.0 监听重叠，
+// 浏览器请求偶发被 civ_mcp 接走返回 404；读到旧默认地址时自动迁到 8010。
+const LEGACY_DEFAULT_ASR_URL = 'http://127.0.0.1:8000/v1/audio/transcriptions';
+
 const DEFAULT_CONFIG = {
-  asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
+  asrUrl: DEFAULT_ASR_URL,
   asrModel: 'small',
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
@@ -147,6 +152,11 @@ const STORAGE_KEYS = {
   radioFixedSegmentMs: 'fixedSegmentMs'
 };
 
+function normalizeAsrUrl(url) {
+  const s = String(url === undefined || url === null ? '' : url).trim();
+  return s === LEGACY_DEFAULT_ASR_URL ? DEFAULT_ASR_URL : s;
+}
+
 function pickConfigFromStorage(data) {
   const out = { ...DEFAULT_CONFIG };
   if (data && typeof data === 'object') {
@@ -154,6 +164,7 @@ function pickConfigFromStorage(data) {
       if (data[sk] !== undefined) out[ck] = data[sk];
     }
   }
+  out.asrUrl = normalizeAsrUrl(out.asrUrl);
   return out;
 }
 
@@ -166,6 +177,7 @@ function pickRuntimeOverride(override) {
   for (const ck of Object.values(STORAGE_KEYS)) {
     if (override[ck] !== undefined) out[ck] = override[ck];
   }
+  if (out.asrUrl !== undefined) out.asrUrl = normalizeAsrUrl(out.asrUrl);
   return out;
 }
 
@@ -174,6 +186,13 @@ async function loadConfig() {
   try {
     const data = await chrome.storage.local.get(Object.keys(STORAGE_KEYS));
     config = pickConfigFromStorage(data);
+    if (data && String(data.radioAsrUrl || '').trim() === LEGACY_DEFAULT_ASR_URL) {
+      try {
+        await chrome.storage.local.set({ radioAsrUrl: config.asrUrl });
+      } catch (e) {
+        /* 写回失败不阻塞本次使用新地址 */
+      }
+    }
   } catch (e) {
     lastConfigLoadError = String((e && e.message) || e);
   }

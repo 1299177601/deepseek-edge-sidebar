@@ -3,8 +3,12 @@
 (function () {
   'use strict';
 
+const DEFAULT_ASR_URL = 'http://127.0.0.1:8010/v1/audio/transcriptions';
+// 旧默认地址（8000）与 civ_mcp 的监听重叠，初始化读到它时自动迁到 8010 并写回。
+const LEGACY_DEFAULT_ASR_URL = 'http://127.0.0.1:8000/v1/audio/transcriptions';
+
 const DEFAULTS = {
-  asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
+  asrUrl: DEFAULT_ASR_URL,
   asrModel: 'small',
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
@@ -45,6 +49,7 @@ function pickConfigFromStorage(data) {
       if (data[sk] !== undefined) out[ck] = data[sk];
     }
   }
+  if (String(out.asrUrl || '').trim() === LEGACY_DEFAULT_ASR_URL) out.asrUrl = DEFAULTS.asrUrl;
   return out;
 }
 
@@ -795,6 +800,13 @@ async function init() {
   try {
     const stored = await chrome.storage.local.get(Object.keys(STORAGE_KEYS));
     cfg = { ...DEFAULTS, ...pickConfigFromStorage(stored) };
+    if (stored && String(stored.radioAsrUrl || '').trim() === LEGACY_DEFAULT_ASR_URL) {
+      try {
+        await chrome.storage.local.set({ radioAsrUrl: cfg.asrUrl });
+      } catch (e) {
+        /* 写回失败不影响本次使用新地址，下次加载还会再迁移 */
+      }
+    }
     cfg.thresholdDb = clamp(cfg.thresholdDb, -70, -20);
     cfg.silenceMs = clamp(cfg.silenceMs, 500, 5000);
     cfg.historyCount = Number(cfg.historyCount) === 2 ? 2 : 3;
