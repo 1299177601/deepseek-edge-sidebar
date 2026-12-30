@@ -132,12 +132,25 @@ function pickConfigFromStorage(data) {
   return out;
 }
 
+let lastConfigLoadError = '';
+
+// 只从外部消息里挑出已知的配置字段（camelCase），不接受任意键。
+function pickRuntimeOverride(override) {
+  const out = {};
+  if (!override || typeof override !== 'object') return out;
+  for (const ck of Object.values(STORAGE_KEYS)) {
+    if (override[ck] !== undefined) out[ck] = override[ck];
+  }
+  return out;
+}
+
 async function loadConfig() {
+  lastConfigLoadError = '';
   try {
     const data = await chrome.storage.local.get(Object.keys(STORAGE_KEYS));
     config = pickConfigFromStorage(data);
   } catch (e) {
-    /* ignore */
+    lastConfigLoadError = String((e && e.message) || e);
   }
   syncRuntimeConfig();
   return config;
@@ -169,7 +182,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'radio:offscreen-start') {
-    enqueueControl(() => startCapture(msg.streamId))
+    enqueueControl(() => startCapture(msg.streamId, msg.config))
       .then(() => sendResponse({ ok: true }))
       .catch((err) => {
         const error = String((err && err.message) || err);
@@ -304,9 +317,15 @@ function resetVadState() {
   vadBuf = null;
 }
 
-async function startCapture(streamId) {
+async function startCapture(streamId, configOverride) {
   await ready;
   await loadConfig();
+  // 以侧栏启动时随消息带来的配置为准（即用户屏幕上看到的内容），覆盖 storage 读到的旧值。
+  const override = pickRuntimeOverride(configOverride);
+  if (Object.keys(override).length > 0) {
+    config = { ...config, ...override };
+    syncRuntimeConfig();
+  }
   await cleanupCapture('restart');
 
   const mySession = ++sessionCounter;
@@ -695,7 +714,14 @@ async function resolveDeepseekKey(rawKey) {
 
 async function translateText(raw, hist, cfg, signal) {
   const key = await resolveDeepseekKey(cfg.deepseekKey);
-  if (!key) throw new Error('未配置 DeepSeek API Key：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。');
+  if (!key) {
+    throw new Error(
+      '未配置 DeepSeek API Key（offscreen 读取到的 key 长度为 ' +
+        String(cfg.deepseekKey || '').length +
+        (lastConfigLoadError ? '，storage 读取失败：' + lastConfigLoadError : '') +
+        '）：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。'
+    );
+  }
   let url = String(cfg.deepseekUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
   // 电台翻译走 OpenAI 兼容的 chat/completions 协议。若用户把主侧栏设置里的
   // Anthropic 协议 Base URL（…/anthropic 或 …/anthropic/v1/messages）抄了过来，
@@ -808,7 +834,8 @@ async function processSegment(job, session) {
   const c2 = makeController();
   let result;
   try {
-    result = await translateText(raw, hist, cfg, c2.signal);
+    // 翻译时重读最新配置：ASR 转写期间用户在设置里刚填好的 Key / URL 也能赶上这一句。
+    result = await translateText(raw, hist, { ...config }, c2.signal);
   } catch (err) {
     if (session !== activeSession || (err && err.name === 'AbortError')) return;
     item.status = 'error';

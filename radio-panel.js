@@ -405,7 +405,8 @@ async function startListening() {
     const res = await sendBg({
       type: 'radio:start-capture',
       tabId: tab.id,
-      tabTitle: tab.title || ''
+      tabTitle: tab.title || '',
+      config: { ...cfg }
     });
     if (!res || !res.ok) {
       throw new Error('后台没有接受启动请求，请查看扩展的 Service Worker 日志。');

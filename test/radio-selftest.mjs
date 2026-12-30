@@ -269,6 +269,20 @@ await checkAsync('background: tab without invocation yields friendly error, no o
 // ---------------------------------------------------------------------------
 // 3) 侧边栏 DOM id 对齐 / manifest 引用
 // ---------------------------------------------------------------------------
+check('offscreen: config maps radioStorage keys; runtime override only accepts known fields', () => {
+  const picked = JSON.parse(
+    runInOff(
+      'JSON.stringify(pickConfigFromStorage({ radioDeepseekKey: "sk-abc", radioDeepseekUrl: "https://api.deepseek.com/chat/completions", radioAsrModel: "small" }))'
+    )
+  );
+  assert.equal(picked.deepseekKey, 'sk-abc');
+  assert.equal(picked.deepseekUrl, 'https://api.deepseek.com/chat/completions');
+  assert.equal(picked.asrModel, 'small');
+  const ov = JSON.parse(runInOff('JSON.stringify(pickRuntimeOverride({ deepseekKey: "sk-xyz", evil: 1 }))'));
+  assert.equal(ov.deepseekKey, 'sk-xyz');
+  assert.equal(ov.evil, undefined);
+});
+
 check('sidepanel: every id used via $() exists in sidepanel.html', () => {
   const html = read('sidepanel.html');
   const js = read('radio-panel.js');

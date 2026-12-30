@@ -157,7 +157,7 @@ async function sendToOffscreen(payload, { attempts = 25, delayMs = 120 } = {}) {
   throw lastErr || new Error('无法连接离屏文档');
 }
 
-async function startCapture({ streamId: providedStreamId, tabId, tabTitle }) {
+async function startCapture({ streamId: providedStreamId, tabId, tabTitle, config: configOverride }) {
   await writeState({
     status: 'starting',
     tabId: tabId ?? null,
@@ -188,7 +188,9 @@ async function startCapture({ streamId: providedStreamId, tabId, tabTitle }) {
 
   try {
     await ensureOffscreen();
-    const res = await sendToOffscreen({ type: 'radio:offscreen-start', streamId });
+    // 把侧栏当前表单里的配置一并传给离屏文档（camelCase 原样），
+    // 这样即使 offscreen 里的 storage 读取有什么异常，翻译也能用上用户刚填的 Key / URL。
+    const res = await sendToOffscreen({ type: 'radio:offscreen-start', streamId, config: configOverride });
     if (!res || !res.ok) throw new Error((res && res.error) || '离屏文档启动失败');
     await writeState({
       status: 'capturing',
