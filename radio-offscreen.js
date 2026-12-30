@@ -30,6 +30,8 @@ const MAX_SUBTITLES = 120;
 const MAX_QUEUE = 8;
 const CHUNK_MS = 250; // MediaRecorder timeslice：每 250ms 产出一个 webm cluster
 const PREBUFFER_CHUNKS = 2; // 预卷 500ms，避免吃掉句首
+const FIXED_OVERLAP_CHUNKS = 4; // 视频模式相邻段重叠 4 × 250ms = 1s，防止窗口边界把词切掉
+const MAX_OVERLAP_WORDS = 12; // 文本去重时最多比对的词数（约 1s 语音远到不了 12 词，留余量）
 const HALLUCINATION_EXACT = new Set([
   'thank you',
   'thank you very much',
@@ -83,6 +85,8 @@ let segmentMode = 'vad';
 let fixedSegmentMs = 10000;
 let segmentStartedAt = 0; // 当前固定窗口的起点（ms，performance.now 时基）；0 表示尚未开始
 let segmentHasVoice = false; // 当前固定窗口内是否检测到过人声（连续 2 次高于阈值）
+let fixedOverlapChunks = []; // 视频模式：上一窗口尾部 chunks，会放在下一段音频开头做重叠
+let prevTranscriptTail = ''; // 视频模式：上一窗口的原始转写，作为下一段 Whisper 的 prompt 并用于文本去重
 
 // 会话 / 队列状态
 let sessionCounter = 0;
@@ -198,6 +202,8 @@ function syncRuntimeConfig() {
     silentSince = 0;
     speaking = false;
     currentChunks = [];
+    fixedOverlapChunks = [];
+    prevTranscriptTail = '';
   }
 }
 
@@ -390,6 +396,8 @@ function resetVadState() {
   vadBuf = null;
   segmentStartedAt = 0;
   segmentHasVoice = false;
+  fixedOverlapChunks = [];
+  prevTranscriptTail = '';
 }
 
 async function startCapture(streamId, configOverride) {
@@ -543,14 +551,18 @@ function vadTick(session) {
       const hadVoice = segmentHasVoice;
       segmentStartedAt = now;
       segmentHasVoice = false;
-      if (hadVoice) {
-        // finishSegment 会把 header + 本窗口收集的 chunks 打包成一段并清空 currentChunks
-        finishSegment();
+      const windowChunks = currentChunks;
+      if (hadVoice && windowChunks.length > 0) {
+        // 上一窗口尾部作为本段开头的重叠音频（转写后要去重）；本窗口尾部留给下一段做重叠。
+        const overlap = fixedOverlapChunks;
+        fixedOverlapChunks = windowChunks.filter((c) => c && c !== headerChunk).slice(-FIXED_OVERLAP_CHUNKS);
+        finishSegment({ fixed: true, overlap });
       } else {
         speaking = false;
         aboveCount = 0;
         silentSince = 0;
         currentChunks = [];
+        fixedOverlapChunks = [];
       }
     }
   } else if (above) {
@@ -584,13 +596,21 @@ function vadTick(session) {
   }
 }
 
-function finishSegment() {
+function finishSegment(opts) {
   speaking = false;
   aboveCount = 0;
   silentSince = 0;
 
+  const overlap = opts && Array.isArray(opts.overlap) ? opts.overlap : [];
   const parts = [];
   if (headerChunk) parts.push(headerChunk);
+  let overlapBlocks = 0;
+  for (const chunk of overlap) {
+    if (chunk && chunk !== headerChunk) {
+      parts.push(chunk);
+      overlapBlocks += 1;
+    }
+  }
   for (const chunk of currentChunks) {
     if (chunk && chunk !== headerChunk) parts.push(chunk);
   }
@@ -599,12 +619,21 @@ function finishSegment() {
   if (!parts.length) return;
   const blob = new Blob(parts, { type: 'audio/webm' });
   if (blob.size < 1000) return;
-  enqueueSegment(blob);
+  if (opts && opts.fixed) {
+    enqueueSegment(blob, { fixed: true, overlap: overlapBlocks > 0 });
+  } else {
+    enqueueSegment(blob);
+  }
 }
 
-function enqueueSegment(blob) {
+function enqueueSegment(blob, meta) {
   if (queue.length >= MAX_QUEUE) queue.shift();
-  queue.push({ blob, ts: Date.now() });
+  queue.push({
+    blob,
+    ts: Date.now(),
+    fixed: !!(meta && meta.fixed),
+    overlap: !!(meta && meta.overlap)
+  });
   runQueue().catch(() => {});
 }
 
@@ -627,6 +656,31 @@ async function runQueue() {
 // ---------------------------------------------------------------------------
 // ASR 转写
 // ---------------------------------------------------------------------------
+
+// 视频模式：相邻两段之间有一段重叠音频，转写文本在衔接处会重复。
+// 比较上一段结尾与当前段开头的词（忽略大小写与标点），删掉当前段开头重复的词。
+// 只认至少 2 个词的重合，避免把恰好相同的单个词（如重复的 "copy"）误删。
+// 若整段都是重复内容，返回 ''（调用方会把空文本当无效段跳过）。
+function stripOverlap(previous, current) {
+  const prevTokens = String(previous || '').trim().split(/\s+/).filter(Boolean);
+  const curTokens = String(current || '').trim().split(/\s+/).filter(Boolean);
+  if (!prevTokens.length || !curTokens.length) return String(current || '').trim();
+  const norm = (w) => String(w).toLowerCase().replace(/[^a-z0-9']/g, '');
+  const maxK = Math.min(MAX_OVERLAP_WORDS, prevTokens.length, curTokens.length);
+  for (let k = maxK; k >= 2; k -= 1) {
+    let ok = true;
+    for (let i = 0; i < k; i += 1) {
+      const a = norm(prevTokens[prevTokens.length - k + i]);
+      const b = norm(curTokens[i]);
+      if (!a || a !== b) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return curTokens.slice(k).join(' ').trim();
+  }
+  return String(current || '').trim();
+}
 
 function cleanTranscript(text) {
   return String(text || '')
@@ -662,7 +716,7 @@ function shouldIgnoreTranscript(text) {
   return false;
 }
 
-async function transcribe(blob, cfg, signal) {
+async function transcribe(blob, cfg, signal, prompt) {
   const url = String(cfg.asrUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) {
     throw new Error('本地 Whisper 接口地址无效，请在设置中填写 http(s) 地址。');
@@ -674,6 +728,9 @@ async function transcribe(blob, cfg, signal) {
   form.append('language', 'en');
   form.append('response_format', 'json');
   form.append('temperature', '0');
+  // 视频模式把上一段尾部文本当 prompt（OpenAI 兼容的可选字段），帮助 Whisper 衔接被切开的句子。
+  const promptText = String(prompt || '').trim();
+  if (promptText) form.append('prompt', promptText.slice(-600));
 
   let res;
   try {
@@ -953,13 +1010,19 @@ async function processSegment(job, session) {
   if (session !== activeSession) return;
   const cfg = { ...config };
 
+  // 视频模式：把上一段的尾部文本作为 Whisper 的 prompt 帮助衔接（重叠音频也已在本段开头）；
+  // 电台模式不带 prompt，也不做文本去重。
+  const isFixed = !!job.fixed;
+  const whisperPrompt = isFixed && job.overlap ? String(prevTranscriptTail || '').slice(-600) : '';
+
   // 第一步：本地 Whisper
   let raw = '';
   const c1 = makeController();
   try {
-    raw = await transcribe(job.blob, cfg, c1.signal);
+    raw = await transcribe(job.blob, cfg, c1.signal, whisperPrompt);
   } catch (err) {
     if (session !== activeSession || (err && err.name === 'AbortError')) return;
+    if (isFixed) prevTranscriptTail = '';
     broadcast({ type: 'radio:notice', level: 'error', text: '转写失败：' + String((err && err.message) || err) });
     return;
   } finally {
@@ -967,6 +1030,16 @@ async function processSegment(job, session) {
   }
   if (session !== activeSession) return;
   raw = cleanTranscript(raw);
+  if (isFixed) {
+    const previous = prevTranscriptTail;
+    // 先更新：下一段拿本段原始转写做去重 / 当 prompt。
+    prevTranscriptTail = raw && !shouldIgnoreTranscript(raw) ? raw : '';
+    if (job.overlap && previous && prevTranscriptTail) {
+      raw = cleanTranscript(stripOverlap(previous, raw));
+    }
+  } else {
+    prevTranscriptTail = '';
+  }
   if (!raw || shouldIgnoreTranscript(raw)) return;
 
   const item = {

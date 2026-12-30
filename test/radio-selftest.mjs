@@ -212,6 +212,108 @@ await checkAsync('packaging: header + prebuffer + live chunk, header appears onc
   assert.equal(res.slice(1800), 'A'.repeat(700));
 });
 
+check('stripOverlap: removes duplicated head words (case/punctuation-insensitive)', () => {
+  const r = runInOff(`stripOverlap('Unit 12 respond to a report of a suspicious vehicle at Fifth and Main.', 'suspicious vehicle at Fifth and Main and it is blocking the road')`);
+  assert.equal(r, 'and it is blocking the road');
+});
+check('stripOverlap: keeps text when no overlap', () => {
+  const r = runInOff(`stripOverlap('Unit 12 respond.', 'Code 2, lights and siren')`);
+  assert.equal(r, 'Code 2, lights and siren');
+});
+check('stripOverlap: single shared word is not removed', () => {
+  const r = runInOff(`stripOverlap('Copy that.', 'Copy the plate please')`);
+  assert.equal(r, 'Copy the plate please');
+});
+check('stripOverlap: fully duplicated segment becomes empty', () => {
+  const r = runInOff(`stripOverlap('unit seven respond to a suspicious vehicle', 'a suspicious vehicle')`);
+  assert.equal(r, '');
+});
+
+await checkAsync('fixed mode: adjacent segments carry 1s overlap and header appears once', async () => {
+  const outStr = await runInOff(`(async () => {
+    performance.now = () => __t;
+    runQueue = async () => {};
+    activeSession = 42;
+    thresholdDb = -40;
+    silenceMs = 1200;
+    segmentMode = 'fixed';
+    fixedSegmentMs = 10000;
+    resetVadState();
+    queue = [];
+    processing = false;
+    headerChunk = new Blob(['H'.repeat(1200)]);
+    __v = 0.1;
+    analyserRef = { fftSize: 4, getFloatTimeDomainData: (buf) => { for (let i = 0; i < buf.length; i++) buf[i] = __v; } };
+    const mk = (ch) => new Blob([ch.repeat(1200)]);
+    __t = 1000; vadTick(42);
+    __t = 1100; vadTick(42);
+    currentChunks = ['a','b','c','d','e','f'].map(mk);
+    __t = 11100; vadTick(42);
+    const job1 = queue[0];
+    const t1 = job1 ? await job1.blob.text() : '';
+    __t = 11200; currentChunks = ['g','h','i'].map(mk); vadTick(42);
+    __t = 11300; vadTick(42);
+    __t = 21100; vadTick(42);
+    const job2 = queue[1];
+    const t2 = job2 ? await job2.blob.text() : '';
+    const res = { t1, t2, f1: job1 && job1.fixed, o1: job1 && job1.overlap, f2: job2 && job2.fixed, o2: job2 && job2.overlap };
+    segmentMode = 'vad';
+    resetVadState();
+    return JSON.stringify(res);
+  })()`);
+  const out = JSON.parse(outStr);
+  assert.equal(out.f1, true);
+  assert.equal(out.o1, false);
+  assert.equal(out.t1.length, 1200 * 7);
+  assert.equal(out.t1.slice(0, 1200), 'H'.repeat(1200));
+  assert.equal(out.t1.slice(1200, 2400), 'a'.repeat(1200));
+  assert.equal(out.t1.slice(7200), 'f'.repeat(1200));
+  assert.equal(out.f2, true);
+  assert.equal(out.o2, true);
+  assert.equal(out.t2.length, 1200 * 8);
+  // 第二段 = header + 第一段尾部 4 块（c d e f）+ 第二段自己的 3 块（g h i）
+  assert.equal(out.t2.slice(0, 1200), 'H'.repeat(1200));
+  assert.equal(out.t2.slice(1200, 2400), 'c'.repeat(1200));
+  assert.equal(out.t2.slice(4800, 6000), 'f'.repeat(1200));
+  assert.equal(out.t2.slice(6000, 7200), 'g'.repeat(1200));
+  assert.equal(out.t2.slice(8400, 9600), 'i'.repeat(1200));
+});
+
+await checkAsync('fixed mode: processSegment strips overlap text and passes previous tail as Whisper prompt', async () => {
+  const out = await runInOff(`(async () => {
+    __prompts = [];
+    __asr = [
+      'unit 7 respond to a report of a suspicious vehicle at Fifth and Main',
+      'suspicious vehicle at Fifth and Main is blocking the road code 2'
+    ];
+    transcribe = async (blob, cfg, signal, prompt) => { __prompts.push(prompt || ''); return __asr.shift(); };
+    translateText = async (raw) => ({ translation: 'ZH:' + raw, notes: '' });
+    prevTranscriptTail = '';
+    subtitles = [];
+    history = [];
+    activeSession = 42;
+    const jobA = { blob: new Blob(['x']), ts: 1, fixed: true, overlap: false };
+    await processSegment(jobA, activeSession);
+    const jobB = { blob: new Blob(['y']), ts: 2, fixed: true, overlap: true };
+    await processSegment(jobB, activeSession);
+    const out = {
+      prompts: __prompts,
+      raws: subtitles.map((s) => s.raw),
+      zh: subtitles.map((s) => s.translated),
+      prev: prevTranscriptTail
+    };
+    transcribe = null;
+    return JSON.stringify(out);
+  })()`);
+  const o = JSON.parse(out);
+  assert.equal(o.prompts[0], '');
+  assert.match(o.prompts[1], /suspicious vehicle at Fifth and Main$/);
+  assert.equal(o.raws.length, 2);
+  assert.equal(o.raws[1], 'is blocking the road code 2');
+  assert.equal(o.zh[1], 'ZH:is blocking the road code 2');
+  assert.equal(o.prev, 'suspicious vehicle at Fifth and Main is blocking the road code 2');
+});
+
 // ---------------------------------------------------------------------------
 // 2) background.js：stub chrome，测 start/stop 串行与竞态
 // ---------------------------------------------------------------------------
