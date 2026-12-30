@@ -747,17 +747,53 @@ async function translateText(raw, hist, cfg, signal) {
   if (/^https?:\/\/api\.deepseek\.com\/(anthropic(\/v1\/messages)?|v1\/messages)\/?$/i.test(url)) {
     url = 'https://api.deepseek.com/chat/completions';
   }
-  const body = {
-    model: String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat',
-    temperature: 0.15,
-    max_tokens: 600,
-    stream: false,
-    messages: [
-      { role: 'system', content: buildSystemPrompt() },
-      { role: 'user', content: buildUserMessage(raw, hist) }
-    ]
-  };
+  const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
+  const messages = [
+    { role: 'system', content: buildSystemPrompt() },
+    { role: 'user', content: buildUserMessage(raw, hist) }
+  ];
 
+  // 第一次请求：600 tokens 足够普通对话模型输出一段翻译 JSON。
+  let maxTokens = 600;
+  let data = await postChat(url, { model, temperature: 0.15, max_tokens: maxTokens, stream: false, messages }, key, signal);
+  let choice = data && data.choices && data.choices[0];
+  let msg = choice && choice.message;
+  let content = String((msg && msg.content) || '').trim();
+
+  // 推理型模型（带 reasoning_content）可能把额度花在思考上，content 为空。
+  // 先尝试从 reasoning_content 里捞已经写好的 JSON 结果。
+  if (!content && msg) {
+    const salvaged = extractTranslationFromReasoning(msg.reasoning_content);
+    if (salvaged) return salvaged;
+  }
+  if (!content) {
+    // 仍为空：加大额度重试一次（推理内容很长时 600 tokens 会被耗尽）。
+    maxTokens = 2000;
+    data = await postChat(url, { model, temperature: 0.15, max_tokens: maxTokens, stream: false, messages }, key, signal);
+    choice = data && data.choices && data.choices[0];
+    msg = choice && choice.message;
+    content = String((msg && msg.content) || '').trim();
+    if (!content && msg) {
+      const salvaged = extractTranslationFromReasoning(msg.reasoning_content);
+      if (salvaged) return salvaged;
+    }
+  }
+  if (!content) {
+    throw new Error(
+      'DeepSeek 返回为空（finish_reason=' +
+        ((choice && choice.finish_reason) || '未知') +
+        '，推理内容长度=' +
+        String((msg && msg.reasoning_content) || '').length +
+        '，max_tokens=' +
+        maxTokens +
+        '）。可在电台设置里把模型改成 deepseek-chat 后重试。'
+    );
+  }
+  return parseTranslation(content);
+}
+
+// 向 DeepSeek chat/completions 发一次请求并返回解析后的 JSON；统一错误文案。
+async function postChat(url, body, key, signal) {
   let res;
   try {
     res = await fetch(url, {
@@ -796,10 +832,25 @@ async function translateText(raw, hist, cfg, signal) {
   } catch (e) {
     throw new Error('DeepSeek 接口返回的不是合法 JSON');
   }
-  const content =
-    data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-  if (!content) throw new Error('DeepSeek 返回为空');
-  return parseTranslation(content);
+  return data;
+}
+
+// 从推理型模型（如带 thinking 的 flash 模型）的 reasoning_content 里提取 {"translation":...,"notes":...}。
+function extractTranslationFromReasoning(reasoning) {
+  const s = String(reasoning || '');
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) {
+    try {
+      const o = JSON.parse(s.slice(a, b + 1));
+      if (o && typeof o.translation === 'string' && o.translation.trim()) {
+        return { translation: o.translation.trim(), notes: String(o.notes || '').trim() };
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------

@@ -294,6 +294,15 @@ check('sidepanel: every id used via $() exists in sidepanel.html', () => {
     assert.match(html, new RegExp('class="' + cls + '"'));
   }
 });
+check('translate: salvage JSON translation from reasoning_content', () => {
+  const r = JSON.parse(
+    runInOff('JSON.stringify(extractTranslationFromReasoning(`想了半天 { "translation": "收到，去仓库", "notes": "10-4=收到" } 完事`))')
+  );
+  assert.equal(r.translation, '收到，去仓库');
+  assert.equal(r.notes, '10-4=收到');
+  assert.equal(runInOff('JSON.stringify(extractTranslationFromReasoning("no json here"))'), 'null');
+});
+
 check('manifest: JSON valid and referenced files exist', () => {
   const m = JSON.parse(read('manifest.json'));
   assert.equal(m.manifest_version, 3);
