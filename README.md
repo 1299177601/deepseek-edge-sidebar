@@ -55,7 +55,7 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
   - 视频模式做重叠与衔接：相邻窗口重叠约 1 秒（上一窗口尾部 4 个 250ms 分片放进下一段开头，每段仍是 header + cluster 的合法 WebM）；转写时把上一段尾部文本作为 Whisper 的 `prompt` 字段，转写后自动去掉当前段开头与上一段结尾重复的词（忽略大小写与标点，至少 2 个词完全重合才删；整段都是重复则跳过不显示）
   - 分片发到本地 Whisper 兼容接口（默认 `http://127.0.0.1:8010/v1/audio/transcriptions`，模型默认 `small`，URL 与模型名可配）转写为英文；转写按原顺序合并，乱序返回的片段自动丢弃或按序拼接。默认端口用 8010 而非 8000，是因为本机 8000 上 whisper 的 `127.0.0.1` 监听与文明6 MCP（`civ_mcp`）的 `0.0.0.0` 监听重叠，浏览器请求偶发被 civ_mcp 接走返回 404；已保存的旧默认 8000 地址会在扩展加载时自动迁到 8010 并写回存储，用户自定义的其他地址不受影响
   - 调用 DeepSeek（默认 `https://api.deepseek.com/chat/completions`，模型默认 `deepseek-chat`）把英文调度文本翻译成自然中文，并带上最近 1–4 条（默认 2 条）英文历史作为上下文；内置美国警用无线电术语解读（10-codes、Code 1/2/3、BOLO 等），译文下方可展开「术语解读」
-  - 字幕区滚动展示英文原文 + 中文译文；顶栏可清空当前字幕
+  - 字幕区滚动展示英文原文 + 中文译文；顶栏可清空当前字幕。默认自动贴底跟随：新字幕到达、中文译文渲染把条目撑高时都会滚到最新；用户用滚轮/鼠标/触摸接管后立即停止跟随并取消排队的自动滚动，不与用户抢滚动权限，新字幕只累计成「↓ N 条新字幕」按钮，点它或自己滚回最底部才恢复跟随
   - 所有配置持久化在 `chrome.storage.local`（键名 `radioAsrUrl`、`radioAsrModel`、`radioDeepseekUrl`、`radioDeepseekKey`、`radioDeepseekModel`、`radioThresholdDb`、`radioSilenceMs`、`radioHistoryCount`、`radioSegmentMode`、`radioFixedSegmentMs`）；DeepSeek Key 可单独填，留空时复用主设置里 DeepSeek（Anthropic 兼容）协议的 Key，不复制到电台存储
   - 捕获状态与字幕存在 `chrome.storage.session`，浏览器重启后清空
 

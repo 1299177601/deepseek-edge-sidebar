@@ -65,6 +65,9 @@ let items = [];
 const itemEls = new Map();
 let autoScroll = true;
 let unread = 0;
+let stickRaf = 0;
+let lastAutoScrollTop = -1;
+let lastAutoScrollAt = 0;
 let startingLocal = false;
 let noticeTimer = null;
 let savedTimer = null;
@@ -529,10 +532,57 @@ function updateSubEl(art, item) {
   }
 }
 
-function handleNewItem() {
+function perfNow() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+// 记住“我们自己刚把列表滚到哪”：scroll 事件据此区分程序性滚动与用户滚动
+function markAutoScrollPos(list) {
+  list.scrollTop = list.scrollHeight;
+  lastAutoScrollTop = list.scrollTop; // 读取浏览器 clamp 之后的真实值
+  lastAutoScrollAt = perfNow();
+}
+
+// 贴底跟随：只在“跟随状态”下滚动。新字幕、译文从“翻译中”变“已翻译”
+// （条目被撑高）都走这里。用户一旦用滚轮/鼠标/触摸接管，stopAutoScroll()
+// 立刻置 autoScroll=false 并取消这里排队的 rAF —— 不跟用户抢滚动。
+function stickToBottom() {
+  if (!autoScroll) return;
   const list = $('subList');
+  if (!list) return;
+  markAutoScrollPos(list);
+  if (stickRaf) return;
+  stickRaf = requestAnimationFrame(() => {
+    stickRaf = 0;
+    if (!autoScroll) return;
+    const l = $('subList');
+    if (!l) return;
+    markAutoScrollPos(l);
+    // 再补一帧：译文换行、字体回退可能让高度在同一帧之后继续变化
+    stickRaf = requestAnimationFrame(() => {
+      stickRaf = 0;
+      if (!autoScroll) return;
+      const l2 = $('subList');
+      if (l2) markAutoScrollPos(l2);
+    });
+  });
+}
+
+function stopAutoScroll() {
+  autoScroll = false;
+  if (stickRaf) {
+    cancelAnimationFrame(stickRaf);
+    stickRaf = 0;
+  }
+}
+
+function atListBottom(list) {
+  return list.scrollHeight - list.scrollTop - list.clientHeight <= 1.5;
+}
+
+function handleNewItem() {
   if (autoScroll) {
-    list.scrollTop = list.scrollHeight;
+    stickToBottom();
   } else {
     unread += 1;
     const b = $('jumpBtn');
@@ -576,6 +626,8 @@ function upsertSubtitleItem(rawItem, opts = {}) {
   $('emptyState').style.display = 'none';
   $('subCount').textContent = String(items.length);
 
+  // 非新条目也会变高（pending → done 撑出中文译文），同样要贴底
+  if (!opts.silent) stickToBottom();
   if (isNew && !opts.silent) handleNewItem();
 }
 
@@ -604,6 +656,7 @@ async function loadSubtitles() {
       const list = $('subList');
       list.scrollTop = list.scrollHeight;
       autoScroll = true;
+      stickToBottom();
     } else {
       $('emptyState').style.display = '';
     }
@@ -749,23 +802,54 @@ function bindEvents() {
 
   $('subList').addEventListener('scroll', () => {
     const list = $('subList');
-    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
-    if (nearBottom) {
+    // 用户自己滚回最底部 → 恢复跟随
+    if (atListBottom(list)) {
       autoScroll = true;
       unread = 0;
       $('jumpBtn').hidden = true;
-    } else if (autoScroll) {
-      autoScroll = false;
+      return;
     }
+    // 只有落在我们刚滚到的位置附近才算程序性滚动；其余位置变化一律视为
+    // 用户接管，立即停止跟随（不会再被新消息拽回底部）。
+    const programmatic = Math.abs(list.scrollTop - lastAutoScrollTop) <= 1 && perfNow() - lastAutoScrollAt < 250;
+    if (!programmatic && autoScroll) stopAutoScroll();
   });
 
   $('jumpBtn').addEventListener('click', () => {
     autoScroll = true;
     unread = 0;
     $('jumpBtn').hidden = true;
-    const list = $('subList');
-    list.scrollTop = list.scrollHeight;
+    stickToBottom();
   });
+
+  // 用户一动手就交出滚动控制权：向上滚轮立刻停；按下（拖动滚动条 / 选中文字）、
+  // 触摸同理。之后滚回最底部会自动恢复跟随，或者点“↓ N 条新字幕”跳到底部。
+  $('subList').addEventListener('wheel', (e) => {
+    if (e.deltaY < 0) stopAutoScroll();
+  }, { passive: true });
+  $('subList').addEventListener('pointerdown', () => stopAutoScroll(), { passive: true });
+  $('subList').addEventListener('touchstart', () => stopAutoScroll(), { passive: true });
+
+  // 兜底：列表 DOM 任何变化（新增、译文/注释渲染）、容器尺寸变化（打开面板、
+  // 拖动侧栏宽度）时，只要仍在跟随状态就重新贴底。用户上滑后 autoScroll 为
+  // false，这里不会再把人拽回去。
+  try {
+    const list = $('subList');
+    if (list && typeof MutationObserver !== 'undefined') {
+      const mo = new MutationObserver(() => {
+        if (autoScroll) stickToBottom();
+      });
+      mo.observe(list, { childList: true, subtree: true, characterData: true });
+    }
+    if (list && typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        if (autoScroll) stickToBottom();
+      });
+      ro.observe(list);
+    }
+  } catch (e) {
+    /* ignore */
+  }
 
   window.addEventListener('focus', () => {
     refreshTargetHint();
@@ -858,7 +942,10 @@ function openOverlay() {
     const el = document.getElementById(id);
     if (el) el.hidden = true;
   }
-  if (root) refreshTargetHint();
+  if (root) {
+    refreshTargetHint();
+    requestAnimationFrame(() => stickToBottom());
+  }
 }
 
 function closeOverlay() {
