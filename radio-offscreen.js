@@ -1,6 +1,17 @@
 // offscreen.js — 音频抓取、本地回放、VAD、切片、Whisper 转写、DeepSeek 翻译
 // 运行在 offscreen document 中（有完整的 DOM / Web Audio / MediaRecorder / fetch）。
 
+// 术语数据由先加载的 radio-terms.js 挂在 globalThis.RADIO_TERMS 上。
+// 必须放在文件最顶部：如果放在文件后段，前面任何一处同步异常都会让这个 const 停在
+// TDZ（未初始化），之后调用 buildSystemPrompt 时就会报 "Cannot access 'TERM_DATA' before initialization"。
+const TERM_DATA =
+  (typeof globalThis !== 'undefined' && globalThis.RADIO_TERMS) || {
+    tenCodes: [],
+    responseCodes: [],
+    terms: [],
+    disclaimer: ''
+  };
+
 const DEFAULT_CONFIG = {
   asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
   asrModel: 'small',
@@ -242,17 +253,24 @@ const ready = (async () => {
   }
 })();
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local') return;
-  let touched = false;
-  for (const [sk, ck] of Object.entries(STORAGE_KEYS)) {
-    if (sk in changes) {
-      config[ck] = changes[sk].newValue === undefined ? DEFAULT_CONFIG[ck] : changes[sk].newValue;
-      touched = true;
-    }
+// 用存在性判断 + try/catch 包住：offscreen 里某些 API 若不可用，不应中断后面的顶层初始化。
+try {
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      let touched = false;
+      for (const [sk, ck] of Object.entries(STORAGE_KEYS)) {
+        if (sk in changes) {
+          config[ck] = changes[sk].newValue === undefined ? DEFAULT_CONFIG[ck] : changes[sk].newValue;
+          touched = true;
+        }
+      }
+      if (touched) syncRuntimeConfig();
+    });
   }
-  if (touched) syncRuntimeConfig();
-});
+} catch (e) {
+  /* 忽略：启动时 loadConfig 仍会读取配置，侧栏也会随启动消息传入当前配置 */
+}
 
 // ---------------------------------------------------------------------------
 // 字幕存储与广播
@@ -610,7 +628,7 @@ async function transcribe(blob, cfg, signal) {
 // DeepSeek 翻译与术语解读
 // ---------------------------------------------------------------------------
 
-const TERM_DATA = globalThis.RADIO_TERMS || { tenCodes: [], responseCodes: [], terms: [], disclaimer: '' };
+// TERM_DATA 定义在文件顶部（避免 TDZ）；这里只放使用它的函数。
 
 function formatTermsForPrompt() {
   const parts = [];
