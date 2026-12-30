@@ -5,7 +5,7 @@
 
 const DEFAULTS = {
   asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
-  asrModel: 'base.en',
+  asrModel: 'small',
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
   deepseekModel: 'deepseek-chat',
