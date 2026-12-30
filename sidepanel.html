@@ -313,14 +313,15 @@
           <label class="field">
             <span>API 地址</span>
             <input id="setDeepseekUrl" type="url" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com/chat/completions" />
+            <small>电台翻译使用 OpenAI 兼容的 chat 补全地址（默认 https://api.deepseek.com/chat/completions）；不要填主设置里的 Anthropic 协议地址（…/anthropic）。</small>
           </label>
           <label class="field">
             <span>API Key</span>
             <div class="secret-row">
-              <input id="setDeepseekKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-..." />
+              <input id="setDeepseekKey" type="password" spellcheck="false" autocomplete="off" placeholder="留空 = 复用主设置 Key" />
               <button id="toggleKeyBtn" class="btn mini" type="button">显示</button>
             </div>
-            <small>Key 只保存在本机 chrome.storage.local，只会发送到上面配置的 DeepSeek 接口。</small>
+            <small>留空时自动复用主侧栏设置里「DeepSeek（Anthropic 兼容）」已保存的 Key；这里单独填写则只用这里的。Key 只保存在本机 chrome.storage.local，只会发送到上面配置的 DeepSeek 接口。</small>
           </label>
           <label class="field">
             <span>模型</span>

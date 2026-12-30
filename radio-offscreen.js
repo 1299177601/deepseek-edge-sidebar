@@ -676,7 +676,7 @@ function parseTranslation(text) {
 
 // 电台没有单独填写 Key 时，复用主侧栏设置里已配置的 DeepSeek Key（只读，不改写用户配置）。
 async function resolveDeepseekKey(rawKey) {
-  const own = String(rawKey || '').trim();
+  const own = String(rawKey || '').trim().replace(/^Bearer\s+/i, '');
   if (own) return own;
   try {
     const data = await chrome.storage.local.get('geekSidebarSettings');
@@ -696,7 +696,13 @@ async function resolveDeepseekKey(rawKey) {
 async function translateText(raw, hist, cfg, signal) {
   const key = await resolveDeepseekKey(cfg.deepseekKey);
   if (!key) throw new Error('未配置 DeepSeek API Key：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。');
-  const url = String(cfg.deepseekUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
+  let url = String(cfg.deepseekUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
+  // 电台翻译走 OpenAI 兼容的 chat/completions 协议。若用户把主侧栏设置里的
+  // Anthropic 协议 Base URL（…/anthropic 或 …/anthropic/v1/messages）抄了过来，
+  // 自动纠正到官方 chat 补全地址，避免 404/400。
+  if (/^https?:\/\/api\.deepseek\.com\/(anthropic(\/v1\/messages)?|v1\/messages)\/?$/i.test(url)) {
+    url = 'https://api.deepseek.com/chat/completions';
+  }
   const body = {
     model: String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat',
     temperature: 0.15,
