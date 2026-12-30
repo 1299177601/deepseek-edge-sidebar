@@ -22,6 +22,9 @@
         <span class="brand-model" id="modelBadge">deepseek-v4.1-flash</span>
       </div>
       <div class="topbar-actions">
+        <button id="btnRadio" class="icon-btn" type="button" title="电台实时翻译" aria-label="电台实时翻译" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13v-1a8 8 0 0 1 16 0v1"/><rect x="2.6" y="12.5" width="4" height="6.6" rx="1.6"/><rect x="17.4" y="12.5" width="4" height="6.6" rx="1.6"/><path d="M19.4 19.1c0 1.5-1.7 2.6-4.4 2.6"/><circle cx="14.4" cy="21.7" r="0.9" fill="currentColor" stroke="none"/></svg>
+        </button>
         <button id="btnNew" class="icon-btn" type="button" title="新建会话" aria-label="新建会话">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
         </button>
@@ -186,5 +189,189 @@
   <script src="memory-store.js"></script>
   <script src="memory-ui.js"></script>
   <script src="sidepanel.js"></script>
+  <!-- 电台实时翻译：全屏浮层 + Shadow DOM 宿主（样式与 ID 隔离，内容由 radio-panel.js 注入） -->
+  <div id="radioOverlay" class="radio-overlay" hidden>
+    <div id="radioHost" class="radio-host"></div>
+  </div>
+  <template id="radioTemplate">
+
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+              <path d="M4 13v-1a8 8 0 0 1 16 0v1" />
+              <rect x="2.6" y="12.5" width="4" height="6.6" rx="1.6" />
+              <rect x="17.4" y="12.5" width="4" height="6.6" rx="1.6" />
+              <path d="M19.4 19.1c0 1.5-1.7 2.6-4.4 2.6" />
+              <circle cx="14.4" cy="21.7" r="0.9" fill="currentColor" stroke="none" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>电台实时翻译</h1>
+            <p>Police Radio Live Translator</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+<button id="radioCloseBtn" class="icon-btn" type="button" title="关闭电台面板" aria-label="关闭电台面板">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+        <button id="settingsBtn" class="icon-btn" type="button" title="设置" aria-label="打开设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.1" />
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.03A1.7 1.7 0 0 0 10.06 3V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.03c.09.7.65 1.24 1.51 1.3H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.67z" />
+          </svg>
+        </button>
+        </div>
+      </header>
+
+      <main class="main">
+        <section class="panel status-panel">
+          <div class="status-line">
+            <span id="statusDot" class="status-dot" data-status="idle"></span>
+            <span id="statusText" class="status-text">未开始监听</span>
+            <span id="tabInfo" class="tab-info"></span>
+          </div>
+          <div class="actions">
+            <button id="toggleBtn" class="btn primary" type="button">
+              <span id="toggleLabel">开始监听</span>
+            </button>
+            <button id="clearBtn" class="btn ghost" type="button" title="清空字幕">清空</button>
+          </div>
+          <div id="notice" class="notice" role="status" aria-live="polite"></div>
+          <p id="targetHint" class="hint small">在要翻译的页面点击扩展图标，再点「开始监听」。</p>
+        </section>
+
+        <section class="panel monitor-panel">
+          <div class="monitor-head">
+            <span class="monitor-title">音量电平</span>
+            <span id="dbValue" class="mono">-∞ dB</span>
+          </div>
+          <div class="meter" id="meter" aria-hidden="true">
+            <div class="meter-fill" id="meterFill"></div>
+            <div class="meter-threshold" id="meterThreshold"></div>
+          </div>
+          <div class="slider-row">
+            <label for="threshold">静音阈值</label>
+            <input type="range" id="threshold" min="-70" max="-20" step="1" value="-40" aria-label="静音阈值（dBFS）" />
+            <span id="thresholdValue" class="mono">-40 dB</span>
+          </div>
+          <p class="hint">
+            滑块实时生效：数值越高越不容易被底噪误触发。电平高于阈值开始收录，静音
+            <span id="silenceHint">1.2</span> 秒后切出一段送转写。
+          </p>
+        </section>
+
+        <section class="panel subtitles-panel">
+          <div class="sub-head">
+            <h2>实时字幕</h2>
+            <span id="subCount" class="count-pill">0</span>
+          </div>
+          <div class="sub-list" id="subList" role="log" aria-live="polite">
+            <div class="empty" id="emptyState">
+              <div class="empty-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+              <p class="empty-title">字幕会在这里滚动出现</p>
+              <p class="empty-sub">
+                先在设置里填好本地 Whisper 地址与 DeepSeek API Key，再点「开始监听」抓取当前标签页的声音。
+              </p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <button id="jumpBtn" class="jump-btn" type="button" hidden>↓ 回到最新</button>
+      <footer class="footer">音频只发送到你在设置中填写的接口 · 翻译由 DeepSeek 完成</footer>
+    </div>
+
+    <div id="drawerBackdrop" class="backdrop"></div>
+
+    <aside id="drawer" class="drawer" aria-hidden="true" aria-label="设置">
+      <div class="drawer-head">
+        <div>
+          <h2>设置</h2>
+          <span id="savedHint" class="saved-hint">修改后自动保存</span>
+        </div>
+        <button id="drawerClose" class="icon-btn" type="button" aria-label="关闭设置">×</button>
+      </div>
+      <div class="drawer-body">
+        <fieldset class="group">
+          <legend>本地 Whisper 转写（英文）</legend>
+          <label class="field">
+            <span>接口地址</span>
+            <input id="setAsrUrl" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8000/v1/audio/transcriptions" />
+            <small>OpenAI 兼容的 /v1/audio/transcriptions 端点，例如 faster-whisper-server、whisper.cpp server。</small>
+          </label>
+          <label class="field">
+            <span>模型名 <em>可选</em></span>
+            <input id="setAsrModel" type="text" spellcheck="false" autocomplete="off" placeholder="base.en" />
+            <small>填入服务端加载的模型名（如 base.en）；留空则不发送 model 字段。</small>
+          </label>
+        </fieldset>
+
+        <fieldset class="group">
+          <legend>DeepSeek 翻译与术语解读</legend>
+          <label class="field">
+            <span>API 地址</span>
+            <input id="setDeepseekUrl" type="url" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com/chat/completions" />
+          </label>
+          <label class="field">
+            <span>API Key</span>
+            <div class="secret-row">
+              <input id="setDeepseekKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-..." />
+              <button id="toggleKeyBtn" class="btn mini" type="button">显示</button>
+            </div>
+            <small>Key 只保存在本机 chrome.storage.local，只会发送到上面配置的 DeepSeek 接口。</small>
+          </label>
+          <label class="field">
+            <span>模型</span>
+            <input id="setDeepseekModel" type="text" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
+          </label>
+        </fieldset>
+
+        <fieldset class="group">
+          <legend>切片与上下文</legend>
+          <label class="field">
+            <span>静音判定时长（毫秒）</span>
+            <input id="setSilenceMs" type="number" min="500" max="5000" step="100" />
+            <small>静音持续这么久就认为一句话结束，默认 1200。</small>
+          </label>
+          <label class="field">
+            <span>携带历史条数</span>
+            <select id="setHistoryCount">
+              <option value="2">2 条</option>
+              <option value="3">3 条</option>
+            </select>
+            <small>调用 DeepSeek 时，把最近 2~3 条英文原文与中文译文作为上下文。</small>
+          </label>
+        </fieldset>
+
+        <details class="group terms-details">
+          <summary>美国警用无线电术语速查</summary>
+          <div id="termsMount" class="terms-mount"></div>
+        </details>
+
+        <p class="privacy">
+          设置保存在 chrome.storage.local。本扩展只捕获「标签页音频」，不使用麦克风；捕获后音频会在本机重放，保持标签页声音正常播放。
+        </p>
+      </div>
+    </aside>
+
+    
+  
+  </template>
+  <template id="radioSubItemTemplate">
+      <article class="sub-item">
+        <div class="sub-meta">
+          <span class="sub-time"></span>
+          <span class="sub-badge"></span>
+        </div>
+        <div class="sub-raw"></div>
+        <div class="sub-zh"></div>
+        <div class="sub-notes" hidden></div>
+      </article>
+    </template>
+
+  <script src="radio-terms.js"></script>
+  <script src="radio-panel.js"></script>
 </body>
 </html>

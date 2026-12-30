@@ -1,0 +1,295 @@
+// Node 自测（不依赖浏览器）：纯函数、VAD 切片、WebM 打包、后台控制队列、DOM id 对齐
+// 运行：node tools/selftest.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let passed = 0;
+
+function check(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log('PASS', name);
+  } catch (e) {
+    console.error('FAIL', name, '-', e.message);
+    process.exitCode = 1;
+  }
+}
+async function checkAsync(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log('PASS', name);
+  } catch (e) {
+    console.error('FAIL', name, '-', e.message);
+    process.exitCode = 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1) offscreen.js：在 vm 中用 stub chrome 加载，测纯函数 / VAD / 打包
+// ---------------------------------------------------------------------------
+const perf = { now: () => 0 };
+const messages = [];
+const offCtx = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  Blob,
+  AbortController,
+  FormData,
+  URL,
+  performance: perf,
+  navigator: {},
+  fetch: undefined,
+  chrome: {
+    runtime: {
+      onMessage: { addListener: () => {} },
+      sendMessage: (msg, cb) => {
+        messages.push(msg);
+        if (typeof cb === 'function') cb();
+      }
+    },
+    storage: {
+      onChanged: { addListener: () => {} },
+      local: { get: async (defaults) => (defaults && typeof defaults === 'object' ? { ...defaults } : {}) },
+      session: { get: async () => ({}), set: async () => {} }
+    }
+  }
+};
+vm.createContext(offCtx);
+vm.runInContext(read('radio-terms.js'), offCtx, { filename: 'terms.js' });
+vm.runInContext(read('radio-offscreen.js'), offCtx, { filename: 'offscreen.js' });
+await sleep(30);
+
+const runInOff = (code) => vm.runInContext(code, offCtx);
+
+check('parseTranslation: ```json fence', () => {
+  const out = JSON.parse(runInOff('JSON.stringify(parseTranslation("```json\\n{\\"translation\\":\\"收到\\",\\"notes\\":\\"10-4 = 收到\\"}\\n```"))'));
+  assert.deepEqual(out, { translation: '收到', notes: '10-4 = 收到' });
+});
+check('parseTranslation: plain text fallback', () => {
+  const out = JSON.parse(runInOff('JSON.stringify(parseTranslation("好的，我明白了。"))'));
+  assert.deepEqual(out, { translation: '好的，我明白了。', notes: '' });
+});
+check('parseTranslation: prose around JSON', () => {
+  const out = JSON.parse(runInOff('JSON.stringify(parseTranslation("结果如下：{\\"translation\\":\\"前方路口\\",\\"notes\\":\\"10-20 位置\\"} 完毕"))'));
+  assert.equal(out.translation, '前方路口');
+  assert.equal(out.notes, '10-20 位置');
+});
+check('parseTranslation: empty stays empty', () => {
+  const out = JSON.parse(runInOff('JSON.stringify(parseTranslation(""))'));
+  assert.equal(out.translation, '');
+});
+
+const ign = (s) => runInOff(`shouldIgnoreTranscript(${JSON.stringify(s)})`);
+check('filter: "Thank you." is ignored', () => assert.equal(ign('Thank you.'), true));
+check('filter: "(shots fired)" is kept', () => assert.equal(ign('(shots fired)'), false));
+check('filter: "[MUSIC]" is ignored', () => assert.equal(ign('[MUSIC]'), true));
+check('filter: dispatch text is kept', () => assert.equal(ign('Unit 7, shots fired at 5th and Main.'), false));
+check('filter: non-latin is ignored', () => assert.equal(ign('啊啊啊'), true));
+
+const prompt = runInOff('buildSystemPrompt()');
+check('system prompt contains terms and JSON instruction', () => {
+  assert.match(prompt, /BOLO/);
+  assert.match(prompt, /10-4/);
+  assert.match(prompt, /Code 3/);
+  assert.match(prompt, /JSON/);
+});
+const userMsg = runInOff("buildUserMessage('Code 3 requested', [{ raw: 'Engine 5 responding', translation: '5号车前往' }])");
+check('user message carries EN+ZH history', () => {
+  assert.match(userMsg, /EN: Engine 5 responding/);
+  assert.match(userMsg, /ZH: 5号车前往/);
+  assert.match(userMsg, /Code 3 requested/);
+});
+check('user message without history has no context header', () => {
+  const m = runInOff("buildUserMessage('Test', [])");
+  assert.doesNotMatch(m, /EN:/);
+});
+check('terms data shape', () => {
+  const t = JSON.parse(
+    runInOff(
+      'JSON.stringify({ tc: RADIO_TERMS.tenCodes.length, rc: RADIO_TERMS.responseCodes.length, tm: RADIO_TERMS.terms.length, bad: [...RADIO_TERMS.tenCodes, ...RADIO_TERMS.responseCodes, ...RADIO_TERMS.terms].filter(r => !Array.isArray(r) || r.length !== 2 || typeof r[0] !== "string" || typeof r[1] !== "string").length })'
+    )
+  );
+  assert.equal(t.bad, 0);
+  assert.ok(t.tc >= 20 && t.rc >= 3 && t.tm >= 15);
+});
+
+await checkAsync('VAD: needs ~200ms above threshold, slices after 1.2s silence', async () => {
+  runInOff(`
+    performance.now = () => __t;
+    runQueue = async () => {};
+    activeSession = 42;
+    thresholdDb = -40;
+    silenceMs = 1200;
+    resetVadState();
+    __v = 0.1;
+    analyserRef = { fftSize: 4, getFloatTimeDomainData: (buf) => { for (let i = 0; i < buf.length; i++) buf[i] = __v; } };
+    __t = 0; vadTick(42);
+    __speakAfter1 = speaking;
+    __t = 100; vadTick(42);
+    __speakAfter2 = speaking;
+    __v = 0;
+    __t = 200; vadTick(42);
+    __t = 1300; vadTick(42);
+    __speakBeforeTimeout = speaking;
+    __t = 1401; vadTick(42);
+    __speakAfterTimeout = speaking;
+  `);
+  const o = JSON.parse(runInOff('JSON.stringify({ a: __speakAfter1, b: __speakAfter2, c: __speakBeforeTimeout, d: __speakAfterTimeout })'));
+  assert.equal(o.a, false, '1st tick should not trigger');
+  assert.equal(o.b, true, '2nd tick should enter speaking');
+  assert.equal(o.c, true, 'still speaking before 1200ms silence');
+  assert.equal(o.d, false, 'segment finished after 1200ms silence');
+});
+
+await checkAsync('packaging: header + prebuffer + live chunk, header appears once', async () => {
+  const res = await runInOff(`(async () => {
+    runQueue = async () => {};
+    headerChunk = new Blob(['H'.repeat(1200)]);
+    speaking = true;
+    preBuffer = [headerChunk, new Blob(['P'.repeat(600)])];
+    currentChunks = preBuffer.slice();
+    onRecorderData({ data: new Blob(['A'.repeat(700)]) });
+    finishSegment();
+    const job = queue[queue.length - 1];
+    return job ? await job.blob.text() : '';
+  })()`);
+  assert.equal(res.length, 1200 + 600 + 700);
+  assert.equal(res.slice(0, 1200), 'H'.repeat(1200));
+  assert.equal(res.slice(1200, 1800), 'P'.repeat(600));
+  assert.equal(res.slice(1800), 'A'.repeat(700));
+});
+
+// ---------------------------------------------------------------------------
+// 2) background.js：stub chrome，测 start/stop 串行与竞态
+// ---------------------------------------------------------------------------
+const bgState = { created: false };
+const bgStore = {};
+let bgListener = null;
+const bgCtx = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  chrome: {
+    storage: {
+      session: {
+        get: async (key) => ({ [key]: bgStore[key] }),
+        set: async (obj) => Object.assign(bgStore, obj)
+      }
+    },
+    offscreen: {
+      hasDocument: async () => bgState.created,
+      createDocument: async () => {
+        await sleep(5);
+        bgState.created = true;
+      },
+      closeDocument: async () => {
+        await sleep(5);
+        bgState.created = false;
+      }
+    },
+    runtime: {
+      onMessage: { addListener: (fn) => (bgListener = fn) },
+      onInstalled: { addListener: () => {} },
+      sendMessage: (msg, cb) => {
+        if (typeof cb === 'function') {
+          cb(undefined);
+          return;
+        }
+        if (msg.type === 'radio:offscreen-start' || msg.type === 'radio:offscreen-stop') {
+          return sleep(15).then(() => ({ ok: true }));
+        }
+        return Promise.resolve({ ok: true });
+      }
+    },
+    action: { onClicked: { addListener: () => {} } },
+    sidePanel: { open: async () => {} },
+    tabCapture: {
+      getMediaStreamId: async ({ targetTabId }) => {
+        if (targetTabId !== 7) throw new Error('Extension has not been invoked for the current page');
+        return 'stream-for-tab-' + targetTabId;
+      }
+    },
+    tabs: { onRemoved: { addListener: () => {} } }
+  }
+};
+vm.createContext(bgCtx);
+vm.runInContext(read('background.js'), bgCtx, { filename: 'background.js' });
+
+const sendBgMsg = (msg) =>
+  new Promise((resolve) => {
+    // vm 上下文的对象原型与主 realm 不同，转成纯 JSON 后再做 deepEqual
+    bgListener(msg, {}, (r) => resolve(r === undefined ? undefined : JSON.parse(JSON.stringify(r))));
+  });
+
+await checkAsync('background: start → capturing; stop→start race ends capturing; duplicate start ignored; stop → idle', async () => {
+  assert.deepEqual(await sendBgMsg({ type: 'radio:start-capture', tabId: 7, tabTitle: 'Dispatch' }), { ok: true });
+  await sleep(120);
+  assert.equal(bgStore.captureState.status, 'capturing');
+  assert.equal(bgState.created, true);
+
+  // 竞态：停止后立刻开始
+  assert.deepEqual(await sendBgMsg({ type: 'radio:stop-capture' }), { ok: true });
+  assert.deepEqual(await sendBgMsg({ type: 'radio:start-capture', tabId: 7, tabTitle: 'Dispatch' }), { ok: true });
+  await sleep(280);
+  assert.equal(bgStore.captureState.status, 'capturing');
+  assert.equal(bgState.created, true);
+
+  // 捕获中重复 START 被忽略
+  assert.deepEqual(await sendBgMsg({ type: 'radio:start-capture', tabId: 7, tabTitle: 'Dispatch' }), { ok: true });
+  await sleep(80);
+  assert.equal(bgStore.captureState.status, 'capturing');
+  assert.equal(bgState.created, true);
+
+  await sendBgMsg({ type: 'radio:stop-capture' });
+  await sleep(200);
+  assert.equal(bgStore.captureState.status, 'idle');
+  assert.equal(bgState.created, false);
+});
+
+await checkAsync('background: tab without invocation yields friendly error, no offscreen left behind', async () => {
+  await sendBgMsg({ type: 'radio:start-capture', tabId: 99, tabTitle: 'Other' });
+  await sleep(120);
+  assert.equal(bgStore.captureState.status, 'error');
+  assert.match(bgStore.captureState.error, /无法捕获目标标签页/);
+  assert.equal(bgState.created, false);
+});
+
+// ---------------------------------------------------------------------------
+// 3) 侧边栏 DOM id 对齐 / manifest 引用
+// ---------------------------------------------------------------------------
+check('sidepanel: every id used via $() exists in sidepanel.html', () => {
+  const html = read('sidepanel.html');
+  const js = read('radio-panel.js');
+  const htmlIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  const refs = new Set([...js.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]));
+  const missing = [...refs].filter((id) => !htmlIds.has(id));
+  assert.deepEqual(missing, []);
+  for (const cls of ['sub-time', 'sub-raw', 'sub-badge', 'sub-zh', 'sub-notes', 'sub-item']) {
+    assert.match(html, new RegExp('class="' + cls + '"'));
+  }
+});
+check('manifest: JSON valid and referenced files exist', () => {
+  const m = JSON.parse(read('manifest.json'));
+  assert.equal(m.manifest_version, 3);
+  const refs = [m.background.service_worker, m.side_panel.default_path, ...Object.values(m.icons), ...Object.values(m.action.default_icon)];
+  for (const r of refs) assert.ok(fs.existsSync(path.join(ROOT, r)), 'missing ' + r);
+  assert.ok(Number(m.minimum_chrome_version) >= 116);
+  const offHtml = read('radio-offscreen.html');
+  for (const r of [...offHtml.matchAll(/(?:src|href)="([^"]+)"/g)].map((x) => x[1])) {
+    assert.ok(fs.existsSync(path.join(ROOT, r)), 'offscreen.html references missing ' + r);
+  }
+});
+
+console.log(passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

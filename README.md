@@ -48,6 +48,14 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
 - API Key 在设置里填写，存 `chrome.storage.local`，代码里不写死
 - 请求失败时展示 HTTP 状态码与接口返回的错误信息
 - 自动适配系统浅色 / 深色主题
+- 电台实时翻译（顶栏无线电图标打开浮层面板，默认隐藏）：
+  - 抓取当前窗口活动标签页的实时音频（`tabCapture` + offscreen document），同时在本地回放，保持标签页原声正常播放
+  - offscreen 内用 Web Audio Analyser 按 150ms 采样做 VAD：能量超过底噪阈值（侧栏滑块 -70～-20 dB，默认 -45 dB，实时生效）后进入说话状态，静音持续 1.2s（可配 0.6～3s）后用 MediaRecorder 打包 webm/opus 分片；电平表显示实时 dB 与阈值线
+  - 分片发到本地 Whisper 兼容接口（默认 `http://127.0.0.1:8000/v1/audio/transcriptions`，模型默认 `base.en`，URL 与模型名可配）转写为英文；转写按原顺序合并，乱序返回的片段自动丢弃或按序拼接
+  - 调用 DeepSeek（默认 `https://api.deepseek.com/chat/completions`，模型默认 `deepseek-chat`）把英文调度文本翻译成自然中文，并带上最近 1–4 条（默认 2 条）英文历史作为上下文；内置美国警用无线电术语解读（10-codes、Code 1/2/3、BOLO 等），译文下方可展开「术语解读」
+  - 字幕区滚动展示英文原文 + 中文译文；顶栏可清空当前字幕
+  - 所有配置持久化在 `chrome.storage.local`（键名 `radioAsrUrl`、`radioAsrModel`、`radioDeepseekUrl`、`radioDeepseekKey`、`radioDeepseekModel`、`radioThresholdDb`、`radioSilenceMs`、`radioHistoryCount`）；DeepSeek Key 可单独填，留空时复用主设置里 DeepSeek（Anthropic 兼容）协议的 Key，不复制到电台存储
+  - 捕获状态与字幕存在 `chrome.storage.session`，浏览器重启后清空
 
 ## 安装（Edge 开发者模式）
 
@@ -108,10 +116,10 @@ Authorization: Bearer <你的 API Key>
 edge-ai-sidebar/
 ├─ LICENSE                MIT + No Claude 许可证（MITNC-1.0）
 ├─ .gitignore             忽略本地临时文件与密钥/备份
-├─ manifest.json          MV3 清单：sidePanel、storage、scripting、host_permissions
-├─ background.js          点击工具栏图标打开侧边栏
-├─ sidepanel.html         侧边栏页面（聊天区 + 历史抽屉 + 设置弹窗）
-├─ sidepanel.css          样式（浅色/深色自适应）
+├─ manifest.json          MV3 清单：sidePanel、storage、scripting、tabCapture、offscreen、activeTab、host_permissions
+├─ background.js          点击工具栏图标打开侧边栏；协调电台 offscreen 文档（创建/关闭、捕获状态、标签页生命周期）
+├─ sidepanel.html         侧边栏页面（聊天区 + 历史抽屉 + 设置弹窗 + 电台浮层宿主与模板）
+├─ sidepanel.css          样式（浅色/深色自适应 + 电台浮层宿主）
 ├─ sidepanel.js           聊天、SSE 流式、会话历史、设置、网页读取、截图、快捷键、记忆注入与自动摘要
 ├─ providers.js           协议适配层：DeepSeek Anthropic 兼容 / OpenAI 兼容（请求构造、SSE 归一化、usage 归一化）
 ├─ content-builder.js     网页文本与图片消息构造（纯函数，可单测）
@@ -119,12 +127,18 @@ edge-ai-sidebar/
 ├─ memory-core.js         记忆核心逻辑（纯函数：状态归一化、卡片/条目/候选/检索/注入/摘要提示词/导入导出）
 ├─ memory-store.js        IndexedDB 持久化
 ├─ memory-ui.js           记忆面板渲染与交互（卡片 / 记忆 / 候选 / 数据）
+├─ radio-terms.js         警用无线电术语表（10-codes、Code 1/2/3、BOLO 等）与系统提示词
+├─ radio-offscreen.html   电台离屏文档
+├─ radio-offscreen.js     tabCapture 音频流、本地回放、Web Audio VAD、webm/opus 打包、Whisper 转写、DeepSeek 翻译
+├─ radio-panel.js         电台面板逻辑（启停、灵敏度滑块、实时电平、双语字幕、设置持久化），挂在 Shadow DOM 中
+├─ radio-panel.css        电台面板样式（Shadow DOM 内使用 `:host`，与主侧栏互不影响）
 ├─ icons/                 扩展图标 16/32/48/128
 ├─ tools/make-icons.ps1   重新生成图标（PowerShell + System.Drawing，可选）
 ├─ test/sse-parser.test.js 解析器测试
 ├─ test/content-builder.test.js 内容构造测试
 ├─ test/memory-core.test.js 记忆核心逻辑单测
 ├─ test/providers.test.js 协议适配层单测
+├─ test/radio-selftest.mjs 电台自测（Node 即可运行，不需要浏览器）
 ├─ CONTRIBUTING.md        贡献指南（含“如何新增一个接口协议”）
 └─ test/edge-cdp.test.mjs  端到端冒烟测试（无头 Edge + Chrome DevTools Protocol）
 ```
@@ -145,8 +159,14 @@ node --check memory-core.js
 node --check memory-store.js
 node --check memory-ui.js
 node --check providers.js
+node --check radio-offscreen.js
+node --check radio-panel.js
+node --check radio-terms.js
+node test/radio-selftest.mjs    # 电台自测：译文解析/过滤/提示词/VAD/打包/background 队列/DOM id 对齐/manifest 引用
 node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到端冒烟，需要 Edge 在默认安装路径
 ```
+
+`test/radio-selftest.mjs` 在 Node 的 `vm` 里加载 `radio-terms.js` 与 `radio-offscreen.js`（桩掉 chrome 与 fetch），验证译文 JSON 解析与兜底、纯非语音片段过滤、系统提示词与历史上下文拼接、术语表结构、VAD 起音/1.2s 静音切片、WebM 打包（文件头只出现一次 + 预卷缓冲）、background 的启动/停止/重复启动/启动失败串行队列、侧栏 `$('id')` 与 sidepanel.html 中 id 的对齐、manifest 引用文件存在，共 19 项。
 
 `test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化、协议适配层（设置里切换 OpenAI 兼容协议、分协议保存、OpenAI 请求构造 / 流式 / usage 归一化、思考档位禁用），共 22 项，不会消耗真实 API Key。
 
@@ -170,6 +190,10 @@ node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到�
 - 候选扫描是本地关键词规则（不是模型判断），漏扫或误扫可以在候选页忽略；只有「自动摘要」会额外调用模型并消耗 token。
 - 自动摘要按轮次计数触发（所有会话累计），每轮只可能生成一条摘要，来源记为会话标题。
 - 后续可扩展：划词提问（`contextMenus` / 右键菜单）、多标签页内容读取、Markdown 渲染、选中历史会话继续、模型下拉预设。
+- 电台翻译需要 Chrome / Edge **116+**（offscreen document、sidePanel 与 `chrome.tabCapture.getMediaStreamId`）。侧边栏由点击工具栏图标打开（`setPanelBehavior({openPanelOnActionClick:true})`），**当前窗口的活动标签页**就是收音目标，因此要先在要翻译的标签页点扩展图标授予 `activeTab` 权限，再在侧栏点顶栏无线电图标 → 「开始监听」。捕获中切换标签页不会自动换源；停止后在目标页重新开始即可。
+- 只能抓取普通网页 / 可注入页面的标签页；`edge://`、扩展页、商店等内置页面不能捕获。标签页必须正在发声，否则拿不到音频流。侧边栏页面自身被捕获时可能是静音的（音频在 offscreen 中播放）。
+- 本地 Whisper 接口需要返回 `{"text": "..."}` 的 OpenAI 兼容格式；默认 `base.en` 是英文模型。转写请求从 offscreen 发出，`host_permissions` 默认只覆盖 `127.0.0.1`、`localhost` 与 `api.deepseek.com`；若把 ASR 或 DeepSeek 地址改到别的主机，会弹出权限申请，拒绝则请求失败。
+- 术语解读是「辅助理解」：10-code 在不同警局含义不同，翻译结果仅供参考，不能作为执法或行动依据；工具只做英文 → 中文，不自动翻译中文输入。
 
 ## 隐私与数据
 

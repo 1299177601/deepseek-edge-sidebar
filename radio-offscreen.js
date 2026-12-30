@@ -1,0 +1,882 @@
+// offscreen.js — 音频抓取、本地回放、VAD、切片、Whisper 转写、DeepSeek 翻译
+// 运行在 offscreen document 中（有完整的 DOM / Web Audio / MediaRecorder / fetch）。
+
+const DEFAULT_CONFIG = {
+  asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
+  asrModel: 'base.en',
+  deepseekUrl: 'https://api.deepseek.com/chat/completions',
+  deepseekKey: '',
+  deepseekModel: 'deepseek-chat',
+  thresholdDb: -40,
+  silenceMs: 1200,
+  historyCount: 3
+};
+
+const MAX_SUBTITLES = 120;
+const MAX_QUEUE = 8;
+const CHUNK_MS = 250; // MediaRecorder timeslice：每 250ms 产出一个 webm cluster
+const PREBUFFER_CHUNKS = 2; // 预卷 500ms，避免吃掉句首
+const HALLUCINATION_EXACT = new Set([
+  'thank you',
+  'thank you very much',
+  'thank you for watching',
+  'thanks for watching',
+  'thanks',
+  'please subscribe',
+  'subscribe',
+  'like and subscribe',
+  'please like and subscribe',
+  'bye',
+  'bye bye',
+  'you',
+  'music',
+  'applause',
+  'silence',
+  'blank audio',
+  'laughter',
+  'crosstalk',
+  'inaudible',
+  'no speech',
+  'the end'
+]);
+
+let config = { ...DEFAULT_CONFIG };
+
+// 音频上下文与录制资源
+let audioContextRef = null;
+let mediaStreamRef = null;
+let recorderRef = null;
+let sourceRef = null;
+let analyserRef = null;
+let vadBuf = null;
+let vadTimer = null;
+
+// VAD 运行状态
+let thresholdDb = -40;
+let silenceMs = 1200;
+let historyCount = 3;
+let levelDb = -100;
+let smoothDb = -100;
+let speaking = false;
+let aboveCount = 0;
+let silentSince = 0;
+let headerChunk = null;
+let preBuffer = [];
+let currentChunks = [];
+let lastLevelBroadcast = 0;
+
+// 会话 / 队列状态
+let sessionCounter = 0;
+let activeSession = 0;
+let capturingActive = false;
+let processing = false;
+let queue = [];
+let history = [];
+let currentController = null;
+let controlChain = Promise.resolve();
+
+// 字幕持久化
+let subtitles = [];
+let subtitleSeq = 0;
+let persistChain = Promise.resolve();
+
+function clampNumber(value, min, max, fallback) {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function broadcast(msg) {
+  try {
+    chrome.runtime.sendMessage(msg, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// 串行化 start / stop，避免连续点击导致两路 getUserMedia 并存
+function enqueueControl(task) {
+  const run = controlChain.then(task, task);
+  controlChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+// 持久化到 chrome.storage.local 时使用带 radio 前缀的键，避免与侧边栏主设置的键冲突。
+const STORAGE_KEYS = {
+  radioAsrUrl: 'asrUrl',
+  radioAsrModel: 'asrModel',
+  radioDeepseekUrl: 'deepseekUrl',
+  radioDeepseekKey: 'deepseekKey',
+  radioDeepseekModel: 'deepseekModel',
+  radioThresholdDb: 'thresholdDb',
+  radioSilenceMs: 'silenceMs',
+  radioHistoryCount: 'historyCount'
+};
+
+function pickConfigFromStorage(data) {
+  const out = { ...DEFAULT_CONFIG };
+  if (data && typeof data === 'object') {
+    for (const [sk, ck] of Object.entries(STORAGE_KEYS)) {
+      if (data[sk] !== undefined) out[ck] = data[sk];
+    }
+  }
+  return out;
+}
+
+async function loadConfig() {
+  try {
+    const data = await chrome.storage.local.get(Object.keys(STORAGE_KEYS));
+    config = pickConfigFromStorage(data);
+  } catch (e) {
+    /* ignore */
+  }
+  syncRuntimeConfig();
+  return config;
+}
+
+function syncRuntimeConfig() {
+  thresholdDb = clampNumber(config.thresholdDb, -90, -10, DEFAULT_CONFIG.thresholdDb);
+  silenceMs = clampNumber(config.silenceMs, 500, 5000, DEFAULT_CONFIG.silenceMs);
+  historyCount = clampNumber(config.historyCount, 0, 5, DEFAULT_CONFIG.historyCount);
+}
+
+const ready = (async () => {
+  await loadConfig();
+  try {
+    const { subtitles: saved } = await chrome.storage.session.get('subtitles');
+    if (Array.isArray(saved)) {
+      subtitles = saved.filter((x) => x && typeof x === 'object').slice(-MAX_SUBTITLES);
+    }
+  } catch (e) {
+    /* ignore */
+  }
+})();
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  let touched = false;
+  for (const [sk, ck] of Object.entries(STORAGE_KEYS)) {
+    if (sk in changes) {
+      config[ck] = changes[sk].newValue === undefined ? DEFAULT_CONFIG[ck] : changes[sk].newValue;
+      touched = true;
+    }
+  }
+  if (touched) syncRuntimeConfig();
+});
+
+// ---------------------------------------------------------------------------
+// 字幕存储与广播
+// ---------------------------------------------------------------------------
+
+function persistSubtitles() {
+  const snapshot = subtitles.slice(-MAX_SUBTITLES);
+  persistChain = persistChain
+    .then(() => chrome.storage.session.set({ subtitles: snapshot }))
+    .catch(() => {});
+}
+
+function upsertSubtitle(item) {
+  const idx = subtitles.findIndex((x) => x.id === item.id);
+  if (idx >= 0) subtitles[idx] = { ...subtitles[idx], ...item };
+  else subtitles.push({ ...item });
+  if (subtitles.length > MAX_SUBTITLES) subtitles = subtitles.slice(-MAX_SUBTITLES);
+  persistSubtitles();
+  broadcast({ type: 'radio:subtitle', item });
+}
+
+function nextSubtitleId() {
+  subtitleSeq += 1;
+  return 'seg_' + Date.now().toString(36) + '_' + subtitleSeq.toString(36);
+}
+
+// ---------------------------------------------------------------------------
+// 音频抓取与 VAD
+// ---------------------------------------------------------------------------
+
+function pickMimeType() {
+  try {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+      return 'audio/webm;codecs=opus';
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return 'audio/webm';
+}
+
+function onRecorderData(event) {
+  const chunk = event.data;
+  if (!chunk || !chunk.size) return;
+  // 第一片包含 EBML/WebM header；之后每个分片是独立的 cluster。
+  // 每次打包都必须带上 headerChunk，否则 Whisper/ffmpeg 无法解码。
+  if (!headerChunk) headerChunk = chunk;
+  preBuffer.push(chunk);
+  while (preBuffer.length > PREBUFFER_CHUNKS) preBuffer.shift();
+  if (speaking) currentChunks.push(chunk);
+}
+
+function resetVadState() {
+  headerChunk = null;
+  preBuffer = [];
+  currentChunks = [];
+  speaking = false;
+  aboveCount = 0;
+  silentSince = 0;
+  levelDb = -100;
+  smoothDb = -100;
+  vadBuf = null;
+}
+
+async function startCapture(streamId) {
+  await ready;
+  await loadConfig();
+  await cleanupCapture('restart');
+
+  const mySession = ++sessionCounter;
+  activeSession = mySession;
+  history = [];
+  resetVadState();
+
+  let mediaStream;
+  try {
+    // 注意：constraints 必须使用 mandatory 的 chromeMediaSource 形式，Edge / Chrome 一致。
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'tab',
+          chromeMediaSourceId: streamId
+        }
+      },
+      video: false
+    });
+  } catch (err) {
+    throw new Error(
+      '无法获取标签页音频：' +
+        ((err && err.message) || String(err)) +
+        '（streamId 可能已过期或被使用过，请重新点击「开始监听」）'
+    );
+  }
+
+  // 若在 await 期间又有新的 start / stop，丢弃这次结果
+  if (mySession !== activeSession) {
+    try {
+      mediaStream.getTracks().forEach((t) => t.stop());
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  try {
+    // 先登记媒体流：即使后面创建 AudioContext / MediaRecorder 抛错，cleanupCapture 也能释放音轨。
+    mediaStreamRef = mediaStream;
+
+    // 使用默认采样率，不指定 16kHz：否则经 destination 回放时声音会变调/变速。
+    // Whisper 服务端会自行解码 webm/opus，不需要在这里重采样。
+    const audioContext = new AudioContext();
+    audioContextRef = audioContext;
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume().catch(() => {});
+    }
+
+    const source = audioContext.createMediaStreamSource(mediaStream);
+    sourceRef = source;
+    // tabCapture 捕获后，标签页原音频会被静音；接到 destination 才能让用户本地继续正常听到。
+    source.connect(audioContext.destination);
+
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    analyserRef = analyser;
+    source.connect(analyser);
+    // 让 AnalyserNode 挂在一条通往 destination 的零增益支路上，保证它持续被渲染，但不会重复出声。
+    const mute = audioContext.createGain();
+    mute.gain.value = 0;
+    analyser.connect(mute);
+    mute.connect(audioContext.destination);
+
+    const recorder = new MediaRecorder(mediaStream, {
+      mimeType: pickMimeType(),
+      audioBitsPerSecond: 32000
+    });
+    recorderRef = recorder;
+    recorder.ondataavailable = onRecorderData;
+    recorder.onerror = (event) => {
+      const message = '音频录制出错：' + ((event && event.error && event.error.message) || '未知错误');
+      failCapture(mySession, message);
+    };
+    recorder.start(CHUNK_MS);
+
+    const track = mediaStream.getAudioTracks()[0];
+    if (track) {
+      track.addEventListener('ended', () => {
+        if (activeSession === mySession && capturingActive) {
+          failCapture(mySession, '标签页音频流已结束（标签页关闭、刷新或捕获被停止）。');
+        }
+      });
+    }
+
+    capturingActive = true;
+    lastLevelBroadcast = 0;
+    vadTimer = setInterval(() => vadTick(mySession), 100);
+    broadcast({ type: 'radio:level', db: -100, speaking: false, thresholdDb, active: true });
+  } catch (err) {
+    if (mySession === activeSession) {
+      await cleanupCapture('start-failed');
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function failCapture(session, message) {
+  if (!capturingActive || session !== activeSession) return;
+  capturingActive = false;
+  broadcast({ type: 'radio:offscreen-state', status: 'error', error: message });
+  cleanupCapture('error').catch(() => {});
+}
+
+function vadTick(session) {
+  if (session !== activeSession) return;
+  const analyser = analyserRef;
+  if (!analyser) return;
+
+  if (!vadBuf || vadBuf.length !== analyser.fftSize) {
+    vadBuf = new Float32Array(analyser.fftSize);
+  }
+  analyser.getFloatTimeDomainData(vadBuf);
+  let sum = 0;
+  for (let i = 0; i < vadBuf.length; i++) {
+    sum += vadBuf[i] * vadBuf[i];
+  }
+  const rms = Math.sqrt(sum / vadBuf.length);
+  const db = rms > 0 ? 20 * Math.log10(rms) : -100;
+  levelDb = Math.max(-100, Math.min(0, db));
+  smoothDb = smoothDb <= -99 ? levelDb : smoothDb * 0.6 + levelDb * 0.4;
+  smoothDb = Math.max(-100, Math.min(0, smoothDb));
+
+  const now = performance.now();
+  const above = smoothDb > thresholdDb;
+
+  if (above) {
+    aboveCount = Math.min(aboveCount + 1, 10);
+    silentSince = 0;
+    // 连续 2 个采样（约 200ms）高于阈值才认为说话开始，过滤单帧爆音；句首由 preBuffer 补偿。
+    if (!speaking && aboveCount >= 2) {
+      speaking = true;
+      currentChunks = preBuffer.slice();
+    }
+  } else {
+    aboveCount = 0;
+    if (speaking) {
+      if (!silentSince) {
+        silentSince = now;
+      } else if (now - silentSince >= silenceMs) {
+        finishSegment();
+      }
+    }
+  }
+
+  if (now - lastLevelBroadcast >= 150) {
+    lastLevelBroadcast = now;
+    broadcast({
+      type: 'radio:level',
+      db: Math.round(smoothDb * 10) / 10,
+      speaking,
+      thresholdDb,
+      active: true
+    });
+  }
+}
+
+function finishSegment() {
+  speaking = false;
+  aboveCount = 0;
+  silentSince = 0;
+
+  const parts = [];
+  if (headerChunk) parts.push(headerChunk);
+  for (const chunk of currentChunks) {
+    if (chunk && chunk !== headerChunk) parts.push(chunk);
+  }
+  currentChunks = [];
+
+  if (!parts.length) return;
+  const blob = new Blob(parts, { type: 'audio/webm' });
+  if (blob.size < 1000) return;
+  enqueueSegment(blob);
+}
+
+function enqueueSegment(blob) {
+  if (queue.length >= MAX_QUEUE) queue.shift();
+  queue.push({ blob, ts: Date.now() });
+  runQueue().catch(() => {});
+}
+
+async function runQueue() {
+  if (processing) return;
+  processing = true;
+  const mySession = activeSession;
+  try {
+    while (queue.length > 0) {
+      if (mySession !== activeSession) break;
+      const job = queue.shift();
+      await processSegment(job, mySession);
+      if (mySession !== activeSession) break;
+    }
+  } finally {
+    if (mySession === activeSession) processing = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ASR 转写
+// ---------------------------------------------------------------------------
+
+function cleanTranscript(text) {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function shouldIgnoreTranscript(text) {
+  const cleaned = cleanTranscript(text);
+  if (cleaned.length < 2) return true;
+  if (!/[A-Za-z]/.test(cleaned)) return true;
+  // 整句只是 [MUSIC] / (applause) / ♪ ... ♪ 这类非语音标记；
+  // 注意不能用“任意括号短句”一刀切，否则 (shots fired) 这种关键信息会被丢掉。
+  const bracket = cleaned.match(/^[\[\(（【♪]+([^\]\)）】♪]*)[\]\)）】♪]+$/);
+  if (bracket) {
+    const inner = bracket[1].trim().toLowerCase();
+    if (
+      inner.length < 40 &&
+      /^(music|applause|laughter|silence|crosstalk|inaudible|inaudible speech|unintelligible|no speech|noise|background noise|blank audio|static|siren|sirens|siren wailing|sound of siren)$/.test(
+        inner
+      )
+    ) {
+      return true;
+    }
+  }
+  const normalized = cleaned
+    .toLowerCase()
+    .replace(/[.!?,;:"'()\[\]♪\-–—]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return true;
+  if (HALLUCINATION_EXACT.has(normalized)) return true;
+  return false;
+}
+
+async function transcribe(blob, cfg, signal) {
+  const url = String(cfg.asrUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('本地 Whisper 接口地址无效，请在设置中填写 http(s) 地址。');
+  }
+  const form = new FormData();
+  form.append('file', blob, 'segment.webm');
+  const modelName = String(cfg.asrModel || '').trim();
+  if (modelName) form.append('model', modelName);
+  form.append('language', 'en');
+  form.append('response_format', 'json');
+  form.append('temperature', '0');
+
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', body: form, signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    throw new Error(
+      '无法连接本地 Whisper 服务（' +
+        url +
+        '）：' +
+        ((err && err.message) || String(err)) +
+        '。请确认服务已启动，端口与地址正确。'
+    );
+  }
+  if (!res.ok) {
+    let detail = '';
+    try {
+      detail = (await res.text()).slice(0, 300);
+    } catch (e) {
+      /* ignore */
+    }
+    throw new Error('Whisper 接口返回 ' + res.status + (detail ? '：' + detail : ''));
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error('Whisper 接口返回的不是合法 JSON');
+  }
+  return cleanTranscript(String((data && (data.text ?? data.transcription ?? '')) || ''));
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek 翻译与术语解读
+// ---------------------------------------------------------------------------
+
+const TERM_DATA = globalThis.RADIO_TERMS || { tenCodes: [], responseCodes: [], terms: [], disclaimer: '' };
+
+function formatTermsForPrompt() {
+  const parts = [];
+  if (TERM_DATA.disclaimer) parts.push('术语说明：' + TERM_DATA.disclaimer);
+  const pushSection = (title, rows) => {
+    if (!Array.isArray(rows) || !rows.length) return;
+    parts.push(title + '：\n' + rows.map(([k, v]) => '- ' + k + ': ' + v).join('\n'));
+  };
+  pushSection('常见 10-codes', TERM_DATA.tenCodes);
+  pushSection('响应等级（如 Code 1/2/3）', TERM_DATA.responseCodes);
+  pushSection('其他常见缩写 / 术语', TERM_DATA.terms);
+  return parts.join('\n\n');
+}
+
+function buildSystemPrompt() {
+  return [
+    '你是一名美国警用无线电实时字幕的翻译与术语解读助手。输入是语音识别（ASR）得到的英文调度文本，可能带有噪声、口音、缩写和识别错误。',
+    '请遵守：',
+    '1. 结合提供的最近上下文纠正明显的识别错误与同音词（如 "ten four"→10-4、"code three"→Code 3、"BOLO"），但不得编造原文没有的信息；无法确定时按字面翻译。',
+    '2. 把英文翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 呼号 / 车牌 / 门牌号等关键信息。数字代码保留原样并在必要处补充中文含义，例如 "10-20"、"Code 3"、"BOLO"。',
+    '3. 对美国警用无线电术语做解读：10-codes、Code 1/2/3（以及 Code 4 等）、BOLO、APB、ATL、MVA、DUI、RP、RO 等常见缩写。它们的含义因州、县和部门而异，请结合上下文选择最可能的含义；如果不确定，在 notes 中简短注明“该代码因部门而异”之类的提示。',
+    '4. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。',
+    '',
+    formatTermsForPrompt()
+  ].join('\n');
+}
+
+function buildUserMessage(raw, hist) {
+  const lines = [];
+  if (hist.length) {
+    lines.push('【最近的上下文（按时间顺序，仅供理解当前句子参考）】');
+    hist.forEach((h, i) => {
+      lines.push(i + 1 + '. EN: ' + h.raw);
+      if (h.translation) lines.push('   ZH: ' + h.translation);
+    });
+    lines.push('');
+  }
+  lines.push('【当前待翻译的英文转写】');
+  lines.push(raw);
+  lines.push('');
+  lines.push('请输出 JSON：{"translation":"...","notes":"..."}');
+  return lines.join('\n');
+}
+
+function parseTranslation(text) {
+  let t = String(text || '').trim();
+  t = t
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const tryParse = (s) => {
+    try {
+      const o = JSON.parse(s);
+      if (o && typeof o === 'object' && !Array.isArray(o)) return o;
+    } catch (e) {
+      /* ignore */
+    }
+    return null;
+  };
+
+  let obj = tryParse(t);
+  if (!obj) {
+    const start = t.indexOf('{');
+    const end = t.lastIndexOf('}');
+    if (start >= 0 && end > start) obj = tryParse(t.slice(start, end + 1));
+  }
+
+  if (obj) {
+    const translation = String(obj.translation ?? obj.zh ?? obj.chinese ?? obj.translated ?? '').trim();
+    const notesRaw = obj.notes ?? obj.note ?? obj.term_notes ?? '';
+    let notes = '';
+    if (Array.isArray(notesRaw)) notes = notesRaw.map((x) => String(x)).join('；');
+    else if (notesRaw && typeof notesRaw === 'object') notes = JSON.stringify(notesRaw);
+    else notes = String(notesRaw || '');
+    notes = notes.trim();
+    if (translation) return { translation, notes };
+  }
+  // 模型没按 JSON 返回时，降级为纯文本翻译，不让整条字幕丢失
+  return { translation: t, notes: '' };
+}
+
+// 电台没有单独填写 Key 时，复用主侧栏设置里已配置的 DeepSeek Key（只读，不改写用户配置）。
+async function resolveDeepseekKey(rawKey) {
+  const own = String(rawKey || '').trim();
+  if (own) return own;
+  try {
+    const data = await chrome.storage.local.get('geekSidebarSettings');
+    const s = data && data.geekSidebarSettings;
+    if (!s || typeof s !== 'object') return '';
+    if (s.providers && typeof s.providers === 'object') {
+      const p = s.providers['deepseek-anthropic'];
+      return String((p && p.apiKey) || '').trim();
+    }
+    // 旧版设置只有顶层 apiKey（当时只有 DeepSeek 一个提供者）
+    return String(s.apiKey || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+async function translateText(raw, hist, cfg, signal) {
+  const key = await resolveDeepseekKey(cfg.deepseekKey);
+  if (!key) throw new Error('未配置 DeepSeek API Key：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。');
+  const url = String(cfg.deepseekUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
+  const body = {
+    model: String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat',
+    temperature: 0.15,
+    max_tokens: 600,
+    stream: false,
+    messages: [
+      { role: 'system', content: buildSystemPrompt() },
+      { role: 'user', content: buildUserMessage(raw, hist) }
+    ]
+  };
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + key
+      },
+      body: JSON.stringify(body),
+      signal
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    throw new Error('无法连接 DeepSeek 接口：' + ((err && err.message) || String(err)));
+  }
+
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const txt = await res.text();
+      try {
+        const j = JSON.parse(txt);
+        detail = (j && j.error && (j.error.message || j.error)) || txt;
+      } catch (e) {
+        detail = txt;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    throw new Error('DeepSeek 接口返回 ' + res.status + (detail ? '：' + String(detail).slice(0, 300) : ''));
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error('DeepSeek 接口返回的不是合法 JSON');
+  }
+  const content =
+    data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+  if (!content) throw new Error('DeepSeek 返回为空');
+  return parseTranslation(content);
+}
+
+// ---------------------------------------------------------------------------
+// 单段处理：ASR → 立即显示英文（翻译中）→ DeepSeek → 更新字幕
+// ---------------------------------------------------------------------------
+
+function makeController() {
+  const c = new AbortController();
+  currentController = c;
+  return c;
+}
+
+function releaseController(c) {
+  if (currentController === c) currentController = null;
+}
+
+async function processSegment(job, session) {
+  if (session !== activeSession) return;
+  const cfg = { ...config };
+
+  // 第一步：本地 Whisper
+  let raw = '';
+  const c1 = makeController();
+  try {
+    raw = await transcribe(job.blob, cfg, c1.signal);
+  } catch (err) {
+    if (session !== activeSession || (err && err.name === 'AbortError')) return;
+    broadcast({ type: 'radio:notice', level: 'error', text: '转写失败：' + String((err && err.message) || err) });
+    return;
+  } finally {
+    releaseController(c1);
+  }
+  if (session !== activeSession) return;
+  raw = cleanTranscript(raw);
+  if (!raw || shouldIgnoreTranscript(raw)) return;
+
+  const item = {
+    id: nextSubtitleId(),
+    ts: job.ts || Date.now(),
+    raw,
+    translated: '',
+    notes: '',
+    status: 'pending',
+    error: ''
+  };
+  upsertSubtitle({ ...item });
+
+  // 第二步：DeepSeek（带最近 2~3 条历史上下文）
+  const hist = historyCount > 0 ? history.slice(-historyCount) : [];
+  const c2 = makeController();
+  let result;
+  try {
+    result = await translateText(raw, hist, cfg, c2.signal);
+  } catch (err) {
+    if (session !== activeSession || (err && err.name === 'AbortError')) return;
+    item.status = 'error';
+    item.error = '翻译失败：' + String((err && err.message) || err);
+    upsertSubtitle({ ...item });
+    history.push({ raw, translation: '' });
+    if (history.length > 12) history.shift();
+    return;
+  } finally {
+    releaseController(c2);
+  }
+  if (session !== activeSession) return;
+
+  item.status = 'done';
+  item.translated = result.translation;
+  item.notes = result.notes || '';
+  item.error = '';
+  upsertSubtitle({ ...item });
+  history.push({ raw, translation: result.translation });
+  if (history.length > 12) history.shift();
+  broadcast({ type: 'radio:notice', level: 'clear', text: '' });
+}
+
+// ---------------------------------------------------------------------------
+// 清理
+// ---------------------------------------------------------------------------
+
+async function cleanupCapture(reason) {
+  activeSession = ++sessionCounter; // 使旧会话里的异步回调全部失效
+  capturingActive = false;
+
+  if (vadTimer) {
+    clearInterval(vadTimer);
+    vadTimer = null;
+  }
+
+  if (recorderRef) {
+    const rec = recorderRef;
+    recorderRef = null;
+    try {
+      rec.ondataavailable = null;
+      rec.onerror = null;
+      if (rec.state !== 'inactive') rec.stop();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  queue = [];
+  if (currentController) {
+    try {
+      currentController.abort();
+    } catch (e) {
+      /* ignore */
+    }
+    currentController = null;
+  }
+  processing = false;
+
+  if (mediaStreamRef) {
+    try {
+      mediaStreamRef.getTracks().forEach((t) => t.stop());
+    } catch (e) {
+      /* ignore */
+    }
+    mediaStreamRef = null;
+  }
+
+  sourceRef = null;
+  analyserRef = null;
+  if (audioContextRef) {
+    const ctx = audioContextRef;
+    audioContextRef = null;
+    try {
+      await ctx.close();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  resetVadState();
+  broadcast({ type: 'radio:level', db: -100, speaking: false, thresholdDb, active: false });
+}
+
+function clearSubtitles() {
+  subtitles = [];
+  persistSubtitles();
+  broadcast({ type: 'radio:subtitles-cleared' });
+}
+
+// ---------------------------------------------------------------------------
+// 消息入口
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'radio:offscreen-start') {
+    enqueueControl(() => startCapture(msg.streamId))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        const error = String((err && err.message) || err);
+        try {
+          sendResponse({ ok: false, error });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
+  if (msg.type === 'radio:offscreen-stop') {
+    enqueueControl(() => cleanupCapture(msg.reason || 'stop'))
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => {
+        try {
+          sendResponse({ ok: true });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
+  if (msg.type === 'radio:set-threshold') {
+    const value = Number(msg.value);
+    if (Number.isFinite(value)) thresholdDb = clampNumber(value, -90, -10, thresholdDb);
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  if (msg.type === 'radio:clear-subtitles') {
+    clearSubtitles();
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+});

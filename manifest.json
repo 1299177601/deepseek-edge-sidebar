@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "DeepSeek Edge Sidebar",
-  "version": "0.3.1",
-  "description": "Edge 侧边栏 AI 聊天助手，接入 DeepSeek Anthropic 兼容端点，支持 SSE 流式输出、会话历史、读取当前网页、截图提问、内置跨会话记忆与缓存命中率显示。",
+  "version": "0.4.0",
+  "description": "Edge 侧边栏 AI 聊天助手（SSE 流式输出、会话历史、读取当前网页、截图提问、跨会话记忆），并内置电台实时翻译：抓取当前标签页音频做本地 Whisper 英文转写 + DeepSeek 中文翻译与警用术语解读。",
   "minimum_chrome_version": "116",
-  "permissions": ["sidePanel", "storage", "scripting"],
+  "permissions": ["sidePanel", "storage", "scripting", "tabCapture", "offscreen", "activeTab"],
   "host_permissions": ["https://api.deepseek.com/*", "<all_urls>"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js"
   },

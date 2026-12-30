@@ -1,0 +1,860 @@
+// radio-panel.js — 主侧栏里的电台面板：启停、设置持久化、实时双语字幕渲染
+// 集成说明：面板挂载在 sidepanel.html 的 #radioHost 的 Shadow DOM 里，样式/ID 与主侧栏完全隔离。
+(function () {
+  'use strict';
+
+const DEFAULTS = {
+  asrUrl: 'http://127.0.0.1:8000/v1/audio/transcriptions',
+  asrModel: 'base.en',
+  deepseekUrl: 'https://api.deepseek.com/chat/completions',
+  deepseekKey: '',
+  deepseekModel: 'deepseek-chat',
+  thresholdDb: -40,
+  silenceMs: 1200,
+  historyCount: 3
+};
+
+const MAX_ITEMS = 120;
+const METER_MIN = -70;
+const METER_MAX = -10;
+
+// 挂载后 root 指向 ShadowRoot；未挂载时回退到 document（light DOM 里存放的模板）。
+let root = null;
+const $ = (id) => (root && root.getElementById(id)) || document.getElementById(id);
+
+// 持久化到 chrome.storage.local 时使用带 radio 前缀的键，避免与主侧栏设置的键冲突。
+const STORAGE_KEYS = {
+  radioAsrUrl: 'asrUrl',
+  radioAsrModel: 'asrModel',
+  radioDeepseekUrl: 'deepseekUrl',
+  radioDeepseekKey: 'deepseekKey',
+  radioDeepseekModel: 'deepseekModel',
+  radioThresholdDb: 'thresholdDb',
+  radioSilenceMs: 'silenceMs',
+  radioHistoryCount: 'historyCount'
+};
+
+function pickConfigFromStorage(data) {
+  const out = { ...DEFAULTS };
+  if (data && typeof data === 'object') {
+    for (const [sk, ck] of Object.entries(STORAGE_KEYS)) {
+      if (data[sk] !== undefined) out[ck] = data[sk];
+    }
+  }
+  return out;
+}
+
+function storagePatchFromConfig() {
+  const patch = {};
+  for (const [sk, ck] of Object.entries(STORAGE_KEYS)) patch[sk] = cfg[ck];
+  return patch;
+}
+
+let cfg = { ...DEFAULTS };
+let state = { status: 'idle', tabId: null, tabTitle: null, error: null, startedAt: null };
+let items = [];
+const itemEls = new Map();
+let autoScroll = true;
+let unread = 0;
+let startingLocal = false;
+let noticeTimer = null;
+let savedTimer = null;
+let thresholdSaveTimer = null;
+let targetTabLabel = '';
+
+// ---------------------------------------------------------------------------
+// 工具函数
+// ---------------------------------------------------------------------------
+
+function clamp(n, lo, hi) {
+  n = Number(n);
+  if (!Number.isFinite(n)) return lo;
+  return Math.min(hi, Math.max(lo, n));
+}
+
+function formatTime(ts) {
+  const d = new Date(ts || Date.now());
+  const p = (n) => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+// 单向消息：读取 lastError，避免“无人接收”在控制台刷错误
+function fireAndForget(msg) {
+  try {
+    chrome.runtime.sendMessage(msg, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// 需要接收方回执的消息（带超时兜底）
+function sendBg(msg) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) {
+          finish(undefined);
+          return;
+        }
+        finish(res);
+      });
+    } catch (e) {
+      finish(undefined);
+    }
+    setTimeout(() => finish(undefined), 1500);
+  });
+}
+
+function showNotice(level, text) {
+  const n = $('notice');
+  clearTimeout(noticeTimer);
+  if (!text) {
+    n.textContent = '';
+    n.className = 'notice';
+    n.dataset.level = '';
+    return;
+  }
+  n.textContent = text;
+  n.className = 'notice ' + (level || 'info');
+  n.dataset.level = level || 'info';
+  if (level !== 'error') {
+    noticeTimer = setTimeout(() => showNotice('info', ''), 6000);
+  }
+}
+
+function flashSaved() {
+  const hint = $('savedHint');
+  hint.textContent = '已保存';
+  hint.classList.add('flash');
+  clearTimeout(savedTimer);
+  savedTimer = setTimeout(() => {
+    hint.textContent = '修改后自动保存';
+    hint.classList.remove('flash');
+  }, 1600);
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+function pctOfMeter(db) {
+  return Math.max(0, Math.min(100, ((db - METER_MIN) / (METER_MAX - METER_MIN)) * 100));
+}
+
+function refreshThresholdUi() {
+  const th = clamp(cfg.thresholdDb, -90, -10);
+  $('thresholdValue').textContent = Math.round(th) + ' dB';
+  $('meterThreshold').style.left = pctOfMeter(th) + '%';
+  const sec = Number(cfg.silenceMs) / 1000;
+  $('silenceHint').textContent = Number.isFinite(sec)
+    ? (Math.round(sec * 10) / 10).toString()
+    : '1.2';
+}
+
+function fillSettings() {
+  $('setAsrUrl').value = cfg.asrUrl || '';
+  $('setAsrModel').value = cfg.asrModel || '';
+  $('setDeepseekUrl').value = cfg.deepseekUrl || '';
+  $('setDeepseekKey').value = cfg.deepseekKey || '';
+  $('setDeepseekModel').value = cfg.deepseekModel || '';
+  $('setSilenceMs').value = String(cfg.silenceMs || DEFAULTS.silenceMs);
+  $('setHistoryCount').value = String([2, 3].includes(Number(cfg.historyCount)) ? Number(cfg.historyCount) : DEFAULTS.historyCount);
+  $('threshold').value = String(clamp(cfg.thresholdDb, -70, -20));
+  refreshThresholdUi();
+}
+
+// 把表单同步到 cfg（纯同步，方便在权限请求前不丢失用户手势）
+function syncFormToConfig() {
+  cfg.asrUrl = $('setAsrUrl').value.trim();
+  cfg.asrModel = $('setAsrModel').value.trim();
+  cfg.deepseekUrl = $('setDeepseekUrl').value.trim();
+  cfg.deepseekKey = $('setDeepseekKey').value.trim();
+  cfg.deepseekModel = $('setDeepseekModel').value.trim();
+
+  const silence = parseInt($('setSilenceMs').value, 10);
+  cfg.silenceMs = Number.isFinite(silence) ? clamp(silence, 500, 5000) : DEFAULTS.silenceMs;
+  $('setSilenceMs').value = String(cfg.silenceMs);
+
+  const hist = Number($('setHistoryCount').value);
+  cfg.historyCount = hist === 2 || hist === 3 ? hist : DEFAULTS.historyCount;
+
+  cfg.thresholdDb = clamp(Math.round(Number($('threshold').value)), -70, -20);
+  refreshThresholdUi();
+  return cfg;
+}
+
+async function persistConfig() {
+  syncFormToConfig();
+  try {
+    await chrome.storage.local.set(storagePatchFromConfig());
+  } catch (e) {
+    /* ignore */
+  }
+  flashSaved();
+}
+
+async function saveSettingsFromForm() {
+  await persistConfig();
+}
+
+function originPattern(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.protocol + '//' + u.hostname + '/*';
+  } catch (e) {
+    return null;
+  }
+}
+
+// 自定义接口（局域网 IP 等）不在默认 host_permissions 中时，按需申请可选权限
+async function ensureHostPermissions() {
+  const candidates = [originPattern(cfg.asrUrl), originPattern(cfg.deepseekUrl)];
+  const unique = [...new Set(candidates.filter(Boolean))];
+  const missing = [];
+  for (const p of unique) {
+    try {
+      const has = await chrome.permissions.contains({ origins: [p] });
+      if (!has) missing.push(p);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  if (!missing.length) return;
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({ origins: missing });
+  } catch (err) {
+    throw new Error('无法请求访问接口地址的权限：' + ((err && err.message) || err));
+  }
+  if (!granted) {
+    throw new Error('未授予访问接口地址的权限，无法开始。请点击「开始监听」并在弹窗中允许访问。');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 状态与启停
+// ---------------------------------------------------------------------------
+
+function applyState(next) {
+  const prevStatus = state.status;
+  state = { ...state, ...(next || {}) };
+  const status = state.status || 'idle';
+  const statusChanged = prevStatus !== status;
+
+  $('statusDot').dataset.status = status;
+  const text = $('statusText');
+  const btn = $('toggleBtn');
+  const label = $('toggleLabel');
+
+  btn.classList.remove('danger');
+
+  if (status === 'capturing') {
+    text.textContent = '正在监听';
+    btn.classList.add('primary');
+    btn.classList.remove('danger');
+    label.textContent = '停止监听';
+    btn.disabled = false;
+    btn.setAttribute('aria-pressed', 'true');
+  } else if (status === 'starting') {
+    text.textContent = '正在启动…';
+    btn.classList.add('primary');
+    label.textContent = '启动中…';
+    btn.disabled = true;
+    btn.setAttribute('aria-pressed', 'false');
+  } else if (status === 'error') {
+    text.textContent = '捕获已停止';
+    btn.classList.add('primary');
+    label.textContent = '开始监听';
+    btn.disabled = startingLocal;
+    btn.setAttribute('aria-pressed', 'false');
+  } else {
+    text.textContent = '未开始监听';
+    btn.classList.add('primary');
+    label.textContent = '开始监听';
+    btn.disabled = startingLocal;
+    btn.setAttribute('aria-pressed', 'false');
+  }
+
+  const tabInfo = $('tabInfo');
+  if ((status === 'capturing' || status === 'starting') && (state.tabTitle || state.tabId)) {
+    tabInfo.textContent = '· ' + (state.tabTitle || '标签页 #' + state.tabId);
+    tabInfo.title = state.tabTitle || '';
+  } else {
+    tabInfo.textContent = '';
+    tabInfo.title = '';
+  }
+
+  const hint = $('targetHint');
+  if (status === 'capturing') {
+    hint.textContent = '正在捕获该标签页音频并生成双语字幕。';
+  } else if (status === 'starting') {
+    hint.textContent = '正在连接标签页音频…';
+  } else {
+    hint.textContent = targetTabLabel
+      ? '将捕获：' + targetTabLabel + '（在目标标签页点击扩展图标可更换）'
+      : '在要翻译的页面点击扩展图标，再点「开始监听」。';
+  }
+
+  if (status !== 'capturing') {
+    applyLevel({ active: false });
+  }
+
+  if (status === 'error') {
+    if (state.error) showNotice('error', state.error);
+  } else if (statusChanged && (status === 'idle' || status === 'starting' || status === 'capturing')) {
+    if ($('notice').dataset.level === 'error') showNotice('info', '');
+  }
+}
+
+function applyLevel(msg) {
+  const fill = $('meterFill');
+  if (!msg || !msg.active) {
+    fill.style.width = '0%';
+    fill.classList.remove('speaking');
+    $('dbValue').textContent = '-∞ dB';
+    return;
+  }
+  const db = Number(msg.db);
+  if (!Number.isFinite(db)) return;
+  fill.style.width = pctOfMeter(db).toFixed(1) + '%';
+  $('dbValue').textContent = db <= -95 ? '-∞ dB' : db.toFixed(1) + ' dB';
+  fill.classList.toggle('speaking', !!msg.speaking);
+}
+
+async function currentWindowId() {
+  try {
+    const w = await chrome.windows.getCurrent();
+    if (w && Number.isInteger(w.id)) return w.id;
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    const w = await chrome.windows.getLastFocused();
+    if (w && Number.isInteger(w.id)) return w.id;
+  } catch (e) {
+    /* ignore */
+  }
+  return null;
+}
+
+// 目标标签页：当前窗口的活动标签页。
+// 侧边栏由 setPanelBehavior({openPanelOnActionClick:true}) 打开，用户点扩展图标即
+// 在当前标签页授予 activeTab 调用权限，因此收音目标就是此刻的活动标签页，不依赖点击事件。
+async function getTargetTab() {
+  const windowId = await currentWindowId();
+  try {
+    const query = windowId != null ? { active: true, windowId } : { active: true, currentWindow: true };
+    const [active] = await chrome.tabs.query(query);
+    return active || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function refreshTargetHint() {
+  const tab = await getTargetTab();
+  targetTabLabel = '';
+  if (tab) {
+    let title = tab.title || '';
+    if (!title && tab.url) {
+      try {
+        title = new URL(tab.url).hostname;
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    targetTabLabel = title || '标签页 #' + tab.id;
+  }
+  if (state.status !== 'capturing' && state.status !== 'starting') {
+    $('targetHint').textContent = targetTabLabel
+      ? '将捕获：' + targetTabLabel + '（在目标标签页点击扩展图标可更换）'
+      : '在要翻译的页面点击扩展图标，再点「开始监听」。';
+  }
+}
+
+async function startListening() {
+  if (startingLocal) return;
+  startingLocal = true;
+  $('toggleBtn').disabled = true;
+  try {
+    syncFormToConfig();
+    await persistConfig();
+
+    if (!/^https?:\/\//i.test(cfg.asrUrl)) {
+      throw new Error('请先在设置里填写合法的本地 Whisper 接口地址（http 或 https）。');
+    }
+
+    // 权限弹窗必须在用户手势内发起
+    await ensureHostPermissions();
+
+    const tab = await getTargetTab();
+    if (!tab) {
+      throw new Error('未找到目标标签页。请先在要翻译的标签页上点击扩展图标打开侧边栏。');
+    }
+
+    targetTabLabel = tab.title || '标签页 #' + tab.id;
+    const res = await sendBg({
+      type: 'radio:start-capture',
+      tabId: tab.id,
+      tabTitle: tab.title || ''
+    });
+    if (!res || !res.ok) {
+      throw new Error('后台没有接受启动请求，请查看扩展的 Service Worker 日志。');
+    }
+
+    if (!(await canTranslate())) {
+      showNotice('info', '尚未配置 DeepSeek API Key：字幕只会显示英文原文，翻译会失败。请在电台设置中填写（也可在主设置里配置 DeepSeek，自动复用）。');
+    } else {
+      showNotice('info', '');
+    }
+  } catch (err) {
+    showNotice('error', (err && err.message) || String(err));
+  } finally {
+    startingLocal = false;
+    applyState(state);
+    refreshTargetHint();
+  }
+}
+
+async function stopListening() {
+  $('toggleBtn').disabled = true;
+  await sendBg({ type: 'radio:stop-capture' });
+  // 正常情况下后台会广播 idle；若广播丢失，稍后从 storage 兜底刷新一次
+  setTimeout(async () => {
+    try {
+      const { captureState } = await chrome.storage.session.get('captureState');
+      if (captureState && (captureState.status === 'idle' || captureState.status === 'error')) {
+        applyState(captureState);
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }, 900);
+}
+
+// 电台自己的 Key 为空时，只要能读到主侧栏设置里已保存的 DeepSeek Key 就算可翻译
+// （读不到也没关系，offscreen 翻译时会再读一次，用户刚在主设置里填的 Key 也能生效）。
+async function canTranslate() {
+  if (String(cfg.deepseekKey || '').trim()) return true;
+  try {
+    const { geekSidebarSettings } = await chrome.storage.local.get('geekSidebarSettings');
+    const s = geekSidebarSettings;
+    if (!s || typeof s !== 'object') return false;
+    if (s.providers && typeof s.providers === 'object') {
+      const p = s.providers['deepseek-anthropic'];
+      return !!(p && String(p.apiKey || '').trim());
+    }
+    return !!String(s.apiKey || '').trim();
+  } catch (e) {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 字幕渲染
+// ---------------------------------------------------------------------------
+
+function updateSubEl(art, item) {
+  art.dataset.status = item.status || 'pending';
+  art.dataset.id = item.id;
+  art.querySelector('.sub-time').textContent = formatTime(item.ts);
+  art.querySelector('.sub-raw').textContent = item.raw || '';
+
+  const badge = art.querySelector('.sub-badge');
+  const zh = art.querySelector('.sub-zh');
+  const notes = art.querySelector('.sub-notes');
+
+  if (item.status === 'done') {
+    badge.textContent = '已翻译';
+    zh.textContent = item.translated || '';
+    const hasNotes = !!item.notes;
+    notes.hidden = !hasNotes;
+    notes.textContent = hasNotes ? item.notes : '';
+  } else if (item.status === 'error') {
+    badge.textContent = '翻译失败';
+    zh.textContent = item.error || '翻译失败';
+    notes.hidden = true;
+    notes.textContent = '';
+  } else {
+    badge.textContent = '翻译中…';
+    zh.textContent = '';
+    notes.hidden = true;
+    notes.textContent = '';
+  }
+}
+
+function handleNewItem() {
+  const list = $('subList');
+  if (autoScroll) {
+    list.scrollTop = list.scrollHeight;
+  } else {
+    unread += 1;
+    const b = $('jumpBtn');
+    b.hidden = false;
+    b.textContent = '↓ ' + unread + ' 条新字幕';
+  }
+}
+
+function upsertSubtitleItem(rawItem, opts = {}) {
+  if (!rawItem || !rawItem.id) return;
+  const item = { ...rawItem };
+  let idx = items.findIndex((x) => x.id === item.id);
+  let isNew = false;
+  if (idx >= 0) {
+    items[idx] = { ...items[idx], ...item };
+  } else {
+    items.push(item);
+    idx = items.length - 1;
+    isNew = true;
+  }
+
+  if (items.length > MAX_ITEMS) {
+    const removed = items.splice(0, items.length - MAX_ITEMS);
+    for (const r of removed) {
+      const node = itemEls.get(r.id);
+      if (node) node.remove();
+      itemEls.delete(r.id);
+    }
+    idx = items.findIndex((x) => x.id === item.id);
+  }
+
+  const merged = items[idx];
+  let art = itemEls.get(merged.id);
+  if (!art) {
+    const frag = $('radioSubItemTemplate').content.cloneNode(true);
+    art = frag.querySelector('.sub-item');
+    itemEls.set(merged.id, art);
+    $('subList').appendChild(art);
+  }
+  updateSubEl(art, merged);
+  $('emptyState').style.display = 'none';
+  $('subCount').textContent = String(items.length);
+
+  if (isNew && !opts.silent) handleNewItem();
+}
+
+function clearSubtitlesLocal() {
+  items = [];
+  itemEls.clear();
+  unread = 0;
+  autoScroll = true;
+  root.querySelectorAll('#subList .sub-item').forEach((n) => n.remove());
+  $('emptyState').style.display = '';
+  $('subCount').textContent = '0';
+  $('jumpBtn').hidden = true;
+}
+
+async function loadSubtitles() {
+  try {
+    const { subtitles } = await chrome.storage.session.get('subtitles');
+    if (Array.isArray(subtitles) && subtitles.length) {
+      // 清掉旧节点，避免重复
+      root.querySelectorAll('#subList .sub-item').forEach((n) => n.remove());
+      itemEls.clear();
+      items = [];
+      for (const it of subtitles.slice(-MAX_ITEMS)) {
+        if (it && it.id) upsertSubtitleItem(it, { silent: true });
+      }
+      const list = $('subList');
+      list.scrollTop = list.scrollHeight;
+      autoScroll = true;
+    } else {
+      $('emptyState').style.display = '';
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 术语速查表
+// ---------------------------------------------------------------------------
+
+function renderTerms() {
+  const data = globalThis.RADIO_TERMS;
+  const mount = $('termsMount');
+  if (!mount) return;
+  mount.textContent = '';
+  if (!data) return;
+
+  if (data.disclaimer) {
+    const p = document.createElement('p');
+    p.className = 'terms-note';
+    p.textContent = data.disclaimer;
+    mount.appendChild(p);
+  }
+
+  const addSection = (title, rows) => {
+    if (!Array.isArray(rows) || !rows.length) return;
+    const h = document.createElement('h4');
+    h.textContent = title;
+    mount.appendChild(h);
+    const dl = document.createElement('dl');
+    dl.className = 'terms-dl';
+    for (const [k, v] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      dl.append(dt, dd);
+    }
+    mount.appendChild(dl);
+  };
+
+  addSection('10-codes', data.tenCodes);
+  addSection('响应等级', data.responseCodes);
+  addSection('常见缩写与术语', data.terms);
+}
+
+// ---------------------------------------------------------------------------
+// 事件绑定与初始化
+// ---------------------------------------------------------------------------
+
+function openDrawer() {
+  $('drawer').classList.add('open');
+  $('drawer').setAttribute('aria-hidden', 'false');
+  $('drawerBackdrop').classList.add('open');
+}
+
+function closeDrawer() {
+  $('drawer').classList.remove('open');
+  $('drawer').setAttribute('aria-hidden', 'true');
+  $('drawerBackdrop').classList.remove('open');
+}
+
+function bindEvents() {
+  $('toggleBtn').addEventListener('click', () => {
+    if (state.status === 'capturing') {
+      stopListening();
+      return;
+    }
+    if (state.status === 'starting') return;
+    startListening();
+  });
+
+  $('clearBtn').addEventListener('click', async () => {
+    clearSubtitlesLocal();
+    fireAndForget({ type: 'radio:clear-subtitles' });
+    try {
+      await chrome.storage.session.set({ subtitles: [] });
+    } catch (e) {
+      /* ignore */
+    }
+  });
+
+  $('threshold').addEventListener('input', () => {
+    const value = clamp(Math.round(Number($('threshold').value)), -70, -20);
+    cfg.thresholdDb = value;
+    refreshThresholdUi();
+    // 实时生效：直接通知 offscreen 更新阈值
+    fireAndForget({ type: 'radio:set-threshold', value });
+    clearTimeout(thresholdSaveTimer);
+    thresholdSaveTimer = setTimeout(async () => {
+      try {
+        await chrome.storage.local.set({ radioThresholdDb: value });
+        flashSaved();
+      } catch (e) {
+        /* ignore */
+      }
+    }, 180);
+  });
+
+  const settingInputs = [
+    'setAsrUrl',
+    'setAsrModel',
+    'setDeepseekUrl',
+    'setDeepseekKey',
+    'setDeepseekModel',
+    'setSilenceMs',
+    'setHistoryCount'
+  ];
+  for (const id of settingInputs) {
+    $(id).addEventListener('change', () => {
+      saveSettingsFromForm();
+    });
+  }
+
+  $('settingsBtn').addEventListener('click', openDrawer);
+  $('drawerClose').addEventListener('click', closeDrawer);
+  $('drawerBackdrop').addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    if ($('drawer').classList.contains('open')) {
+      closeDrawer();
+      return;
+    }
+    if (isOverlayOpen()) closeOverlay();
+  });
+
+  $('toggleKeyBtn').addEventListener('click', () => {
+    const input = $('setDeepseekKey');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $('toggleKeyBtn').textContent = show ? '隐藏' : '显示';
+  });
+
+  $('subList').addEventListener('scroll', () => {
+    const list = $('subList');
+    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+    if (nearBottom) {
+      autoScroll = true;
+      unread = 0;
+      $('jumpBtn').hidden = true;
+    } else if (autoScroll) {
+      autoScroll = false;
+    }
+  });
+
+  $('jumpBtn').addEventListener('click', () => {
+    autoScroll = true;
+    unread = 0;
+    $('jumpBtn').hidden = true;
+    const list = $('subList');
+    list.scrollTop = list.scrollHeight;
+  });
+
+  window.addEventListener('focus', () => {
+    refreshTargetHint();
+  });
+
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => {
+      refreshTargetHint();
+    });
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || typeof msg !== 'object') return;
+  if (sender && sender.id && sender.id !== chrome.runtime.id) return;
+
+  if (msg.type === 'radio:capture-state' && msg.state) {
+    applyState(msg.state);
+  } else if (msg.type === 'radio:subtitle' && msg.item) {
+    upsertSubtitleItem(msg.item);
+  } else if (msg.type === 'radio:subtitles-cleared') {
+    clearSubtitlesLocal();
+  } else if (msg.type === 'radio:level') {
+    applyLevel(msg);
+  } else if (msg.type === 'radio:notice') {
+    if (msg.level === 'clear') showNotice('info', '');
+    else showNotice(msg.level || 'info', msg.text || '');
+  }
+});
+
+async function init() {
+  try {
+    const stored = await chrome.storage.local.get(Object.keys(STORAGE_KEYS));
+    cfg = { ...DEFAULTS, ...pickConfigFromStorage(stored) };
+    cfg.thresholdDb = clamp(cfg.thresholdDb, -70, -20);
+    cfg.silenceMs = clamp(cfg.silenceMs, 500, 5000);
+    cfg.historyCount = Number(cfg.historyCount) === 2 ? 2 : 3;
+  } catch (e) {
+    cfg = { ...DEFAULTS };
+  }
+
+  fillSettings();
+  renderTerms();
+  bindEvents();
+
+  try {
+    const { captureState } = await chrome.storage.session.get('captureState');
+    if (captureState && typeof captureState === 'object') {
+      state = { ...state, ...captureState };
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  applyState(state);
+  await loadSubtitles();
+  await refreshTargetHint();
+}
+
+// ---------------------------------------------------------------------------
+// 集成到主侧栏：挂载到 #radioHost 的 Shadow DOM，并接管顶栏的电台开关按钮
+// ---------------------------------------------------------------------------
+
+function isOverlayOpen() {
+  const overlay = document.getElementById('radioOverlay');
+  return !!overlay && !overlay.hidden;
+}
+
+function openOverlay() {
+  const overlay = document.getElementById('radioOverlay');
+  const btn = document.getElementById('btnRadio');
+  if (!overlay) return;
+  overlay.hidden = false;
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-expanded', 'true');
+  }
+  // 打开电台时把主侧栏的浮层先收起来，避免关闭电台后突然冒出旧浮层
+  for (const id of ['settingsOverlay', 'historyOverlay', 'memoryOverlay']) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = true;
+  }
+  if (root) refreshTargetHint();
+}
+
+function closeOverlay() {
+  const overlay = document.getElementById('radioOverlay');
+  const btn = document.getElementById('btnRadio');
+  if (overlay) overlay.hidden = true;
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleOverlay() {
+  if (isOverlayOpen()) closeOverlay();
+  else openOverlay();
+}
+
+function mountRadioPanel() {
+  const host = document.getElementById('radioHost');
+  const overlay = document.getElementById('radioOverlay');
+  const tpl = document.getElementById('radioTemplate');
+  if (!host || !overlay || !tpl) return;
+
+  root = host.attachShadow({ mode: 'open' });
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = 'radio-panel.css';
+  root.appendChild(link);
+  root.appendChild(tpl.content.cloneNode(true));
+
+  const openBtn = document.getElementById('btnRadio');
+  if (openBtn) {
+    openBtn.addEventListener('click', toggleOverlay);
+    openBtn.setAttribute('aria-expanded', 'false');
+  }
+  const closeBtn = $('radioCloseBtn');
+  if (closeBtn) closeBtn.addEventListener('click', closeOverlay);
+
+  init().catch((err) => {
+    console.error('radio panel init failed', err);
+    try {
+      showNotice('error', '电台面板初始化失败：' + ((err && err.message) || err));
+    } catch (e) {
+      /* ignore */
+    }
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', mountRadioPanel);
+} else {
+  mountRadioPanel();
+}
+
+})();
