@@ -243,6 +243,18 @@
         </section>
 
         <section class="panel monitor-panel">
+          <div class="mode-switch" role="group" aria-label="切段模式">
+            <button type="button" id="radioModeVad" class="mode-btn active" aria-pressed="true" title="电台模式：静音一段时间后切出一段">电台模式</button>
+            <button type="button" id="radioModeFixed" class="mode-btn" aria-pressed="false" title="视频模式：每过固定时长切出一段">视频模式</button>
+          </div>
+          <div class="fixed-row" id="fixedSegmentRow" hidden>
+            <label for="radioFixedSec">切段时长</label>
+            <input type="number" id="radioFixedSec" min="3" max="60" step="1" value="10" />
+            <span class="unit">秒</span>
+          </div>
+          <p class="hint" id="radioFixedHint" hidden>
+            视频模式：每 <span id="fixedHintSec">10</span> 秒切一段发送；低于阈值的静音窗口会被跳过。
+          </p>
           <div class="monitor-head">
             <span class="monitor-title">音量电平</span>
             <span id="dbValue" class="mono">-∞ dB</span>
@@ -256,7 +268,7 @@
             <input type="range" id="threshold" min="-70" max="-20" step="1" value="-40" aria-label="静音阈值（dBFS）" />
             <span id="thresholdValue" class="mono">-40 dB</span>
           </div>
-          <p class="hint">
+          <p class="hint" id="radioVadHint">
             滑块实时生效：数值越高越不容易被底噪误触发。电平高于阈值开始收录，静音
             <span id="silenceHint">1.2</span> 秒后切出一段送转写。
           </p>
@@ -334,7 +346,7 @@
           <label class="field">
             <span>静音判定时长（毫秒）</span>
             <input id="setSilenceMs" type="number" min="500" max="5000" step="100" />
-            <small>静音持续这么久就认为一句话结束，默认 1200。</small>
+            <small>电台模式下生效：静音持续这么久就认为一句话结束，默认 1200。</small>
           </label>
           <label class="field">
             <span>携带历史条数</span>

@@ -20,7 +20,10 @@ const DEFAULT_CONFIG = {
   deepseekModel: 'deepseek-chat',
   thresholdDb: -40,
   silenceMs: 1200,
-  historyCount: 3
+  historyCount: 3,
+  // 切段模式：'vad' = 电台模式（静音 silenceMs 后切段）；'fixed' = 视频模式（每 fixedSegmentMs 切一段）
+  segmentMode: 'vad',
+  fixedSegmentMs: 10000
 };
 
 const MAX_SUBTITLES = 120;
@@ -75,6 +78,11 @@ let headerChunk = null;
 let preBuffer = [];
 let currentChunks = [];
 let lastLevelBroadcast = 0;
+// 切段模式运行状态
+let segmentMode = 'vad';
+let fixedSegmentMs = 10000;
+let segmentStartedAt = 0; // 当前固定窗口的起点（ms，performance.now 时基）；0 表示尚未开始
+let segmentHasVoice = false; // 当前固定窗口内是否检测到过人声（连续 2 次高于阈值）
 
 // 会话 / 队列状态
 let sessionCounter = 0;
@@ -130,7 +138,9 @@ const STORAGE_KEYS = {
   radioDeepseekModel: 'deepseekModel',
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
-  radioHistoryCount: 'historyCount'
+  radioHistoryCount: 'historyCount',
+  radioSegmentMode: 'segmentMode',
+  radioFixedSegmentMs: 'fixedSegmentMs'
 };
 
 function pickConfigFromStorage(data) {
@@ -167,10 +177,28 @@ async function loadConfig() {
   return config;
 }
 
+function nowMs() {
+  return typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function syncRuntimeConfig() {
   thresholdDb = clampNumber(config.thresholdDb, -90, -10, DEFAULT_CONFIG.thresholdDb);
   silenceMs = clampNumber(config.silenceMs, 500, 5000, DEFAULT_CONFIG.silenceMs);
   historyCount = clampNumber(config.historyCount, 0, 5, DEFAULT_CONFIG.historyCount);
+  fixedSegmentMs = clampNumber(config.fixedSegmentMs, 3000, 60000, DEFAULT_CONFIG.fixedSegmentMs);
+  const mode = config.segmentMode === 'fixed' ? 'fixed' : 'vad';
+  if (mode !== segmentMode) {
+    // 切换切段方式：清空未完成的片段，从下一个窗口重新开始计时
+    segmentMode = mode;
+    segmentStartedAt = 0;
+    segmentHasVoice = false;
+    aboveCount = 0;
+    silentSince = 0;
+    speaking = false;
+    currentChunks = [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +250,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'radio:set-threshold') {
     const value = Number(msg.value);
     if (Number.isFinite(value)) thresholdDb = clampNumber(value, -90, -10, thresholdDb);
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  // 切段方式即时生效：'vad' = 电台模式（静音 1.2s 切段）；'fixed' = 视频模式（固定时长窗口）
+  if (msg.type === 'radio:set-mode') {
+    config.segmentMode = msg.value === 'fixed' ? 'fixed' : 'vad';
+    syncRuntimeConfig();
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+
+  if (msg.type === 'radio:set-fixed-ms') {
+    const value = Number(msg.value);
+    if (Number.isFinite(value)) {
+      config.fixedSegmentMs = clampNumber(value, 3000, 60000, config.fixedSegmentMs);
+      syncRuntimeConfig();
+    }
     try {
       sendResponse({ ok: true });
     } catch (e) {
@@ -320,7 +374,8 @@ function onRecorderData(event) {
   if (!headerChunk) headerChunk = chunk;
   preBuffer.push(chunk);
   while (preBuffer.length > PREBUFFER_CHUNKS) preBuffer.shift();
-  if (speaking) currentChunks.push(chunk);
+  // 视频模式按固定窗口收集整段音频；电台模式只在说话期间收集。
+  if (speaking || segmentMode === 'fixed') currentChunks.push(chunk);
 }
 
 function resetVadState() {
@@ -333,6 +388,8 @@ function resetVadState() {
   levelDb = -100;
   smoothDb = -100;
   vadBuf = null;
+  segmentStartedAt = 0;
+  segmentHasVoice = false;
 }
 
 async function startCapture(streamId, configOverride) {
@@ -471,7 +528,32 @@ function vadTick(session) {
   const now = performance.now();
   const above = smoothDb > thresholdDb;
 
-  if (above) {
+  if (segmentMode === 'fixed') {
+    // 视频模式：固定窗口切段，不依赖静音。
+    // aboveCount 仍用于「段内是否有人声」判断（连续 2 次高于阈值才算有声音），
+    // 纯静音的窗口直接丢弃，不送 Whisper。
+    if (above) {
+      aboveCount = Math.min(aboveCount + 1, 10);
+      if (aboveCount >= 2) segmentHasVoice = true;
+    } else {
+      aboveCount = 0;
+    }
+    if (!segmentStartedAt) segmentStartedAt = now;
+    if (now - segmentStartedAt >= fixedSegmentMs) {
+      const hadVoice = segmentHasVoice;
+      segmentStartedAt = now;
+      segmentHasVoice = false;
+      if (hadVoice) {
+        // finishSegment 会把 header + 本窗口收集的 chunks 打包成一段并清空 currentChunks
+        finishSegment();
+      } else {
+        speaking = false;
+        aboveCount = 0;
+        silentSince = 0;
+        currentChunks = [];
+      }
+    }
+  } else if (above) {
     aboveCount = Math.min(aboveCount + 1, 10);
     silentSince = 0;
     // 连续 2 个采样（约 200ms）高于阈值才认为说话开始，过滤单帧爆音；句首由 preBuffer 补偿。

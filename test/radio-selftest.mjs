@@ -151,6 +151,49 @@ await checkAsync('VAD: needs ~200ms above threshold, slices after 1.2s silence',
   assert.equal(o.d, false, 'segment finished after 1200ms silence');
 });
 
+await checkAsync('fixed mode: slices on fixed window and skips silent windows', async () => {
+  const out = JSON.parse(
+    runInOff(`(() => {
+      performance.now = () => __t;
+      runQueue = async () => {};
+      activeSession = 42;
+      thresholdDb = -40;
+      silenceMs = 1200;
+      segmentMode = 'fixed';
+      fixedSegmentMs = 10000;
+      resetVadState();
+      headerChunk = new Blob(['H'.repeat(1200)]);
+      __v = 0.1;
+      analyserRef = { fftSize: 4, getFloatTimeDomainData: (buf) => { for (let i = 0; i < buf.length; i++) buf[i] = __v; } };
+      function __tick(t) { __t = t; currentChunks.push(new Blob(['x'.repeat(1200)])); vadTick(42); }
+      __tick(1000);
+      __tick(1100);
+      __tick(11100);
+      const seg1 = queue.length;
+      __v = 0;
+      __tick(11200);
+      __tick(11300);
+      __tick(21200);
+      const seg2 = queue.length;
+      __v = 0.1;
+      __tick(21300);
+      __tick(21400);
+      __tick(21500);
+      __tick(21600);
+      __tick(31500);
+      const seg3 = queue.length;
+      const mode = segmentMode;
+      segmentMode = 'vad';
+      resetVadState();
+      return JSON.stringify({ seg1, seg2, seg3, mode });
+    })()`)
+  );
+  assert.equal(out.mode, 'fixed', 'mode stays fixed during test');
+  assert.equal(out.seg1, 1, 'first voiced window should be sliced');
+  assert.equal(out.seg2, 1, 'silent window should be skipped');
+  assert.equal(out.seg3, 2, 'second voiced window should be sliced');
+});
+
 await checkAsync('packaging: header + prebuffer + live chunk, header appears once', async () => {
   const res = await runInOff(`(async () => {
     runQueue = async () => {};

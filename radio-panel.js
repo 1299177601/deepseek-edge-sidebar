@@ -11,7 +11,9 @@ const DEFAULTS = {
   deepseekModel: 'deepseek-chat',
   thresholdDb: -40,
   silenceMs: 1200,
-  historyCount: 3
+  historyCount: 3,
+  segmentMode: 'vad',
+  fixedSegmentMs: 10000
 };
 
 const MAX_ITEMS = 120;
@@ -31,7 +33,9 @@ const STORAGE_KEYS = {
   radioDeepseekModel: 'deepseekModel',
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
-  radioHistoryCount: 'historyCount'
+  radioHistoryCount: 'historyCount',
+  radioSegmentMode: 'segmentMode',
+  radioFixedSegmentMs: 'fixedSegmentMs'
 };
 
 function pickConfigFromStorage(data) {
@@ -159,6 +163,32 @@ function refreshThresholdUi() {
     : '1.2';
 }
 
+// 切段模式 UI：电台模式（静音触发） / 视频模式（固定时长窗口）
+function refreshModeUi() {
+  const mode = cfg.segmentMode === 'fixed' ? 'fixed' : 'vad';
+  const vadBtn = $('radioModeVad');
+  const fixedBtn = $('radioModeFixed');
+  vadBtn.classList.toggle('active', mode !== 'fixed');
+  fixedBtn.classList.toggle('active', mode === 'fixed');
+  vadBtn.setAttribute('aria-pressed', String(mode !== 'fixed'));
+  fixedBtn.setAttribute('aria-pressed', String(mode === 'fixed'));
+  $('fixedSegmentRow').hidden = mode !== 'fixed';
+  $('radioVadHint').hidden = mode === 'fixed';
+  $('radioFixedHint').hidden = mode !== 'fixed';
+  const sec = Math.round(clamp(cfg.fixedSegmentMs, 3000, 60000) / 1000);
+  $('radioFixedSec').value = String(sec);
+  $('fixedHintSec').textContent = String(sec);
+}
+
+function setSegmentMode(mode) {
+  cfg.segmentMode = mode === 'fixed' ? 'fixed' : 'vad';
+  refreshModeUi();
+  // 直接通知 offscreen 立即切换（不依赖 storage.onChanged 的时序），同时持久化到 storage.local。
+  fireAndForget({ type: 'radio:set-mode', value: cfg.segmentMode });
+  fireAndForget({ type: 'radio:set-fixed-ms', value: cfg.fixedSegmentMs });
+  persistConfig();
+}
+
 function fillSettings() {
   $('setAsrUrl').value = cfg.asrUrl || '';
   $('setAsrModel').value = cfg.asrModel || '';
@@ -169,6 +199,7 @@ function fillSettings() {
   $('setHistoryCount').value = String([2, 3].includes(Number(cfg.historyCount)) ? Number(cfg.historyCount) : DEFAULTS.historyCount);
   $('threshold').value = String(clamp(cfg.thresholdDb, -70, -20));
   refreshThresholdUi();
+  refreshModeUi();
 }
 
 // 把表单同步到 cfg（纯同步，方便在权限请求前不丢失用户手势）
@@ -669,6 +700,14 @@ function bindEvents() {
     }, 180);
   });
 
+  $('radioModeVad').addEventListener('click', () => setSegmentMode('vad'));
+  $('radioModeFixed').addEventListener('click', () => setSegmentMode('fixed'));
+  $('radioFixedSec').addEventListener('change', () => {
+    const sec = Math.round(clamp(Number($('radioFixedSec').value), 3, 60));
+    cfg.fixedSegmentMs = sec * 1000;
+    setSegmentMode(cfg.segmentMode);
+  });
+
   const settingInputs = [
     'setAsrUrl',
     'setAsrModel',
@@ -759,6 +798,10 @@ async function init() {
     cfg.thresholdDb = clamp(cfg.thresholdDb, -70, -20);
     cfg.silenceMs = clamp(cfg.silenceMs, 500, 5000);
     cfg.historyCount = Number(cfg.historyCount) === 2 ? 2 : 3;
+    cfg.segmentMode = cfg.segmentMode === 'fixed' ? 'fixed' : 'vad';
+    cfg.fixedSegmentMs = Number.isFinite(Number(cfg.fixedSegmentMs))
+      ? clamp(Number(cfg.fixedSegmentMs), 3000, 60000)
+      : DEFAULTS.fixedSegmentMs;
   } catch (e) {
     cfg = { ...DEFAULTS };
   }
