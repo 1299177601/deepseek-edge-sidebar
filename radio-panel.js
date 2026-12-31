@@ -85,6 +85,12 @@ const SUMMARY_EVERY = 20;
 // 插话纠错（监听中向模型提问）
 let askItems = []; // 当前会话的插话问答 [{ id, q, a, status: 'pending'|'done'|'error', error }]
 let askPending = null; // 正在等回答的那条插话
+// 插话区滚动跟随：默认贴底显示最新问答；用户用滚轮/触摸/拖动接管后以用户为准，
+// 滚回最底部或切换会话后恢复自动跟随。
+let askStick = true;
+let askStickRaf = 0;
+let askAutoScrollTop = -1;
+let askAutoScrollAt = 0;
 
 // ---------------------------------------------------------------------------
 // 工具函数
@@ -776,6 +782,34 @@ async function handleSubtitleMessage(item) {
 // 插话纠错：监听中向模型提问（纠错译名 / 确认漏听），回答以气泡显示，并写进当前会话
 // ---------------------------------------------------------------------------
 
+function releaseAskAutoScroll() {
+  askStick = false;
+  if (askStickRaf) {
+    cancelAnimationFrame(askStickRaf);
+    askStickRaf = 0;
+  }
+}
+
+// 贴底：只在跟随状态（askStick）下滚动，写完后再补一帧，覆盖气泡换行引起的高度变化。
+function stickAskToBottom() {
+  if (!askStick) return;
+  const box = $('askHistory');
+  if (!box || box.hidden) return;
+  box.scrollTop = box.scrollHeight;
+  askAutoScrollTop = box.scrollTop;
+  askAutoScrollAt = perfNow();
+  if (askStickRaf) return;
+  askStickRaf = requestAnimationFrame(() => {
+    askStickRaf = 0;
+    if (!askStick) return;
+    const b = $('askHistory');
+    if (!b || b.hidden) return;
+    b.scrollTop = b.scrollHeight;
+    askAutoScrollTop = b.scrollTop;
+    askAutoScrollAt = perfNow();
+  });
+}
+
 function renderAskBubbles() {
   const box = $('askHistory');
   if (!box) return;
@@ -795,9 +829,11 @@ function renderAskBubbles() {
     box.appendChild(pair);
   }
   box.hidden = list.length === 0;
+  if (list.length > 0) stickAskToBottom();
 }
 
 async function loadAskHistory(sid) {
+  askStick = true;
   askItems = [];
   askPending = null;
   const rs = radioSessions();
@@ -1249,6 +1285,7 @@ function bindEvents() {
       if (rs && activeSessionId) {
         await rs.clearMessages(activeSessionId);
         askItems = [];
+        askStick = true;
         renderAskBubbles();
         $('sessionSummary').value = '';
         $('summaryState').textContent = '暂无';
@@ -1380,6 +1417,25 @@ function bindEvents() {
   }, { passive: true });
   $('subList').addEventListener('pointerdown', () => stopAutoScroll(), { passive: true });
   $('subList').addEventListener('touchstart', () => stopAutoScroll(), { passive: true });
+
+  // 插话纠错区：新问答出现/回答填充时贴底（在 renderAskBubbles 里调用）。
+  // 用户用滚轮往上翻、拖动滚动条或触摸拖动时，交给用户控制，不再把人拽回底部；
+  // 滚回最底部后恢复跟随。判断“程序性滚动”的办法与字幕列表相同。
+  const askBox = $('askHistory');
+  if (askBox) {
+    askBox.addEventListener('scroll', () => {
+      if (askBox.hidden) return;
+      if (atListBottom(askBox)) {
+        askStick = true;
+        return;
+      }
+      const programmatic = Math.abs(askBox.scrollTop - askAutoScrollTop) <= 1 && perfNow() - askAutoScrollAt < 250;
+      if (!programmatic && askStick) releaseAskAutoScroll();
+    });
+    askBox.addEventListener('wheel', (e) => {
+      if (e.deltaY < 0) releaseAskAutoScroll();
+    }, { passive: true });
+  }
 
   // 兜底：列表 DOM 任何变化（新增、译文/注释渲染）、容器尺寸变化（打开面板、
   // 拖动侧栏宽度）时，只要仍在跟随状态就重新贴底。用户上滑后 autoScroll 为
