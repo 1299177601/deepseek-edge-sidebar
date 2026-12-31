@@ -25,7 +25,9 @@ const DEFAULT_CONFIG = {
   deepseekModel: 'deepseek-chat',
   thresholdDb: -40,
   silenceMs: 1200,
-  historyCount: 3,
+  historyCount: 6,
+  // 上下文截断策略：'auto' = 会话摘要 + 最近 historyCount 条；'off' = 不带摘要，只带最近 historyCount 条
+  summaryMode: 'auto',
   // 切段模式：'vad' = 电台模式（静音 silenceMs 后切段）；'fixed' = 视频模式（每 fixedSegmentMs 切一段）
   segmentMode: 'vad',
   fixedSegmentMs: 10000
@@ -75,7 +77,8 @@ let vadTimer = null;
 // VAD 运行状态
 let thresholdDb = -40;
 let silenceMs = 1200;
-let historyCount = 3;
+let historyCount = 6;
+let summaryMode = 'auto';
 let levelDb = -100;
 let smoothDb = -100;
 let speaking = false;
@@ -148,6 +151,7 @@ const STORAGE_KEYS = {
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
   radioHistoryCount: 'historyCount',
+  radioSummaryMode: 'summaryMode',
   radioSegmentMode: 'segmentMode',
   radioFixedSegmentMs: 'fixedSegmentMs'
 };
@@ -200,6 +204,16 @@ async function loadConfig() {
   return config;
 }
 
+// 当前选中的会话 id（侧栏写入 storage.local；没有会话时返回空串）
+async function readActiveSessionId() {
+  try {
+    const got = await chrome.storage.local.get('radioActiveSessionId');
+    return got && got.radioActiveSessionId ? String(got.radioActiveSessionId) : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 function nowMs() {
   return typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
     ? performance.now()
@@ -209,7 +223,8 @@ function nowMs() {
 function syncRuntimeConfig() {
   thresholdDb = clampNumber(config.thresholdDb, -90, -10, DEFAULT_CONFIG.thresholdDb);
   silenceMs = clampNumber(config.silenceMs, 500, 5000, DEFAULT_CONFIG.silenceMs);
-  historyCount = clampNumber(config.historyCount, 0, 5, DEFAULT_CONFIG.historyCount);
+  historyCount = clampNumber(config.historyCount, 0, 12, DEFAULT_CONFIG.historyCount);
+  summaryMode = config.summaryMode === 'off' ? 'off' : 'auto';
   fixedSegmentMs = clampNumber(config.fixedSegmentMs, 3000, 60000, DEFAULT_CONFIG.fixedSegmentMs);
   const mode = config.segmentMode === 'fixed' ? 'fixed' : 'vad';
   if (mode !== segmentMode) {
@@ -851,26 +866,56 @@ function formatTermsForPrompt() {
   return parts.join('\n\n');
 }
 
-function buildSystemPrompt() {
-  return [
-    '你是一名美国警用无线电实时字幕的翻译与术语解读助手。输入是语音识别（ASR）得到的英文调度文本，可能带有噪声、口音、缩写和识别错误。',
+function buildSystemPrompt(guidePrompt) {
+  const lines = [
+    '你是一名美国警用无线电实时字幕的翻译与术语解读助手。输入是语音识别（ASR）得到的英文转写，可能来自警用无线电调度，也可能来自视频里的对话或旁白；可能带有噪声、口音、缩写和识别错误。',
     '请遵守：',
     '1. 结合提供的最近上下文纠正明显的识别错误与同音词（如 "ten four"→10-4、"code three"→Code 3、"BOLO"），但不得编造原文没有的信息；无法确定时按字面翻译。',
     '2. 把英文翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 呼号 / 车牌 / 门牌号等关键信息。数字代码保留原样并在必要处补充中文含义，例如 "10-20"、"Code 3"、"BOLO"。',
     '3. 对美国警用无线电术语做解读：10-codes、Code 1/2/3（以及 Code 4 等）、BOLO、APB、ATL、MVA、DUI、RP、RO 等常见缩写。它们的含义因州、县和部门而异，请结合上下文选择最可能的含义；如果不确定，在 notes 中简短注明“该代码因部门而异”之类的提示。',
-    '4. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。',
-    '',
-    formatTermsForPrompt()
-  ].join('\n');
+    '4. 电影 / 视频里的口语、俚语、比喻要意译成自然的中文口语，不要生硬直译（例如把 Bunny-ear marketing 这类说法按语境翻顺）。',
+    '5. 当前英文可能是被切开的半句：如果它明显接着上一句（与上下文里的英文局部重叠或紧接其后），请承接上文把中文说完整；与上文重复的英文部分不要重复翻译，只译新增部分。若整句大部分已在上文译过，translation 开头可加「…」表示接上句。',
+    '6. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。'
+  ];
+  const guide = String(guidePrompt || '').trim();
+  if (guide) {
+    lines.push('');
+    lines.push('【本会话背景（用户提供，仅用于理解内容与选择翻译语气，不要翻译或复述它）】');
+    lines.push(guide);
+  }
+  lines.push('');
+  lines.push(formatTermsForPrompt());
+  return lines.join('\n');
 }
 
-function buildUserMessage(raw, hist) {
+function buildUserMessage(raw, histOrCtx) {
   const lines = [];
-  if (hist.length) {
+  // 兼容旧调用：传数组 = 历史条目；传对象 = { summary, pairs, interjections }
+  const ctx = Array.isArray(histOrCtx) ? { pairs: histOrCtx } : histOrCtx && typeof histOrCtx === 'object' ? histOrCtx : {};
+  const summary = String(ctx.summary || '').trim();
+  if (summary) {
+    lines.push('【本会话较早内容的摘要（供参考，不要翻译）】');
+    lines.push(summary);
+    lines.push('');
+  }
+  const inter = Array.isArray(ctx.interjections) ? ctx.interjections : [];
+  if (inter.length) {
+    lines.push('【最近一次用户插话与你的回答（供参考，不要翻译）】');
+    for (const h of inter) {
+      if (h && h.question) lines.push('用户：' + h.question);
+      if (h && h.answer) lines.push('你：' + h.answer);
+    }
+    lines.push('');
+  }
+  const pairs = Array.isArray(ctx.pairs) ? ctx.pairs : [];
+  if (pairs.length) {
     lines.push('【最近的上下文（按时间顺序，仅供理解当前句子参考）】');
-    hist.forEach((h, i) => {
-      lines.push(i + 1 + '. EN: ' + h.raw);
-      if (h.translation) lines.push('   ZH: ' + h.translation);
+    pairs.forEach((h, i) => {
+      if (!h) return;
+      const en = h.rawEn !== undefined ? h.rawEn : h.raw !== undefined ? h.raw : '';
+      const zh = h.zh !== undefined ? h.zh : h.translation !== undefined ? h.translation : '';
+      lines.push(i + 1 + '. EN: ' + en);
+      if (zh) lines.push('   ZH: ' + zh);
     });
     lines.push('');
   }
@@ -956,9 +1001,10 @@ async function translateText(raw, hist, cfg, signal) {
     url = 'https://api.deepseek.com/chat/completions';
   }
   const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
+  const ctx = Array.isArray(hist) ? { pairs: hist } : hist && typeof hist === 'object' ? hist : {};
   const messages = [
-    { role: 'system', content: buildSystemPrompt() },
-    { role: 'user', content: buildUserMessage(raw, hist) }
+    { role: 'system', content: buildSystemPrompt(ctx.guidePrompt) },
+    { role: 'user', content: buildUserMessage(raw, ctx) }
   ];
 
   // 第一次请求：600 tokens 足够普通对话模型输出一段翻译 JSON。
@@ -1114,6 +1160,8 @@ async function processSegment(job, session) {
   }
   if (!raw || shouldIgnoreTranscript(raw)) return;
 
+  // 当前会话 id：有会话时，提示词 / 摘要 / 最近上下文 / 插话都从会话库里取。
+  const activeSid = await readActiveSessionId();
   const item = {
     id: nextSubtitleId(),
     ts: job.ts || Date.now(),
@@ -1121,17 +1169,32 @@ async function processSegment(job, session) {
     translated: '',
     notes: '',
     status: 'pending',
-    error: ''
+    error: '',
+    sessionId: activeSid,
+    mode: isFixed ? 'video' : 'radio'
   };
   upsertSubtitle({ ...item });
 
-  // 第二步：DeepSeek（带最近 2~3 条历史上下文）
-  const hist = historyCount > 0 ? history.slice(-historyCount) : [];
+  // 第二步：DeepSeek（会话提示词 + 滚动摘要 + 最近 historyCount 条已完成翻译）
+  let ctx = null;
+  if (activeSid) {
+    try {
+      const rs = typeof globalThis !== 'undefined' ? globalThis.RadioSessions : null;
+      if (rs && typeof rs.getContext === 'function') {
+        ctx = await rs.getContext(activeSid, { maxPairs: historyCount });
+      }
+    } catch (e) {
+      ctx = null;
+    }
+  }
+  if (ctx && summaryMode === 'off') ctx.summary = '';
+  const histOrCtx = ctx || (historyCount > 0 ? history.slice(-historyCount) : []);
+  if (session !== activeSession) return;
   const c2 = makeController();
   let result;
   try {
     // 翻译时重读最新配置：ASR 转写期间用户在设置里刚填好的 Key / URL 也能赶上这一句。
-    result = await translateText(raw, hist, { ...config }, c2.signal);
+    result = await translateText(raw, histOrCtx, { ...config }, c2.signal);
   } catch (err) {
     if (session !== activeSession || (err && err.name === 'AbortError')) return;
     item.status = 'error';

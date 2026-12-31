@@ -1027,6 +1027,110 @@ input[type="range"]:focus-visible {
   margin-bottom: 12px;
 }
 
+/* ---------- 会话栏 ---------- */
+.session-panel {
+  padding: 10px 12px;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-label {
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+
+.session-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.session-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.mini-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  border-color: var(--accent);
+  color: #ffd77a;
+}
+
+.prompt-details {
+  margin-top: 8px;
+}
+
+.prompt-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.prompt-state {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.prompt-state.on {
+  background: rgba(255, 176, 32, 0.16);
+  color: #ffd77a;
+}
+
+.session-prompt {
+  width: 100%;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 44px;
+}
+
+.session-prompt:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.prompt-details .hint {
+  margin: 6px 0 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;

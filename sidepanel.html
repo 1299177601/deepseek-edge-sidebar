@@ -242,6 +242,26 @@
           <p id="targetHint" class="hint small">在要翻译的页面点击扩展图标，再点「开始监听」。</p>
         </section>
 
+        <section class="panel session-panel">
+          <div class="session-row">
+            <label class="session-label" for="sessionSelect">会话</label>
+            <select id="sessionSelect" class="session-select" title="选择会话（切换后从该会话的历史继续累积）"></select>
+            <button id="sessionNewBtn" class="mini-btn" type="button" title="新建会话" aria-label="新建会话">＋</button>
+            <button id="sessionRenameBtn" class="mini-btn" type="button" title="重命名当前会话" aria-label="重命名当前会话">✎</button>
+            <button id="sessionDeleteBtn" class="mini-btn" type="button" title="删除当前会话" aria-label="删除当前会话">🗑</button>
+          </div>
+          <details id="promptDetails" class="prompt-details">
+            <summary>内容提示 <span class="prompt-state" id="promptState">未填写</span></summary>
+            <textarea id="sessionPrompt" class="session-prompt" rows="2" placeholder="告诉模型这个视频/频道的背景，例如：推理游戏实况，旁白自嘲；InkSpark 是侦探社社长…"></textarea>
+            <p class="hint small">只对当前会话生效，随会话保存；修改后下一句起效，会放进每次翻译的系统提示里。</p>
+          </details>
+          <details id="summaryDetails" class="prompt-details">
+            <summary>会话摘要 <span class="prompt-state" id="summaryState">暂无</span></summary>
+            <textarea id="sessionSummary" class="session-prompt" rows="2" readonly></textarea>
+            <p class="hint small">每 20 条新译文或停止监听时自动更新，只给模型作延续参考；更早的原文留在本机会话记录里可回看。</p>
+          </details>
+        </section>
+
         <section class="panel monitor-panel">
           <div class="mode-switch" role="group" aria-label="切段模式">
             <button type="button" id="radioModeVad" class="mode-btn active" aria-pressed="true" title="电台模式：静音一段时间后切出一段">电台模式</button>
@@ -350,11 +370,16 @@
           </label>
           <label class="field">
             <span>携带历史条数</span>
-            <select id="setHistoryCount">
-              <option value="2">2 条</option>
-              <option value="3">3 条</option>
+            <input id="setHistoryCount" type="number" min="0" max="12" step="1" />
+            <small>调用 DeepSeek 时携带最近几条已完成的英文原文与中文译文（0~12，默认 6；数字越大越连贯也越贵）。</small>
+          </label>
+          <label class="field">
+            <span>上下文截断策略</span>
+            <select id="setSummaryMode">
+              <option value="auto">摘要 + 最近几条（推荐，省 token 且保持连贯）</option>
+              <option value="off">只用最近几条，不带摘要（最省 token）</option>
             </select>
-            <small>调用 DeepSeek 时，把最近 2~3 条英文原文与中文译文作为上下文。</small>
+            <small>摘要策略：每累积 20 条新译文或停止监听时，用一次小调用把旧内容压成约 200 字中文摘要；更早的原文不再发给模型，但仍保存在本机会话里可回看。省 token 策略：不生成摘要，每次只带「会话提示 + 最近几条已翻完的译文 + 最近一组插话问答」。</small>
           </label>
         </fieldset>
 
@@ -385,6 +410,7 @@
     </template>
 
   <script src="radio-terms.js"></script>
+  <script src="radio-sessions.js"></script>
   <script src="radio-panel.js"></script>
 </body>
 </html>

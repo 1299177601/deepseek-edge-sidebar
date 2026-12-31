@@ -15,7 +15,8 @@ const DEFAULTS = {
   deepseekModel: 'deepseek-chat',
   thresholdDb: -40,
   silenceMs: 1200,
-  historyCount: 3,
+  historyCount: 6,
+  summaryMode: 'auto',
   segmentMode: 'vad',
   fixedSegmentMs: 10000
 };
@@ -38,6 +39,7 @@ const STORAGE_KEYS = {
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
   radioHistoryCount: 'historyCount',
+  radioSummaryMode: 'summaryMode',
   radioSegmentMode: 'segmentMode',
   radioFixedSegmentMs: 'fixedSegmentMs'
 };
@@ -73,6 +75,13 @@ let noticeTimer = null;
 let savedTimer = null;
 let thresholdSaveTimer = null;
 let targetTabLabel = '';
+// 会话（IndexedDB）
+let activeSessionId = null;
+let sessionList = [];
+let promptSaveTimer = null;
+let summarizingSessionId = null;
+let pendingForceSummary = null;
+const SUMMARY_EVERY = 20;
 
 // ---------------------------------------------------------------------------
 // 工具函数
@@ -204,7 +213,8 @@ function fillSettings() {
   $('setDeepseekKey').value = cfg.deepseekKey || '';
   $('setDeepseekModel').value = cfg.deepseekModel || '';
   $('setSilenceMs').value = String(cfg.silenceMs || DEFAULTS.silenceMs);
-  $('setHistoryCount').value = String([2, 3].includes(Number(cfg.historyCount)) ? Number(cfg.historyCount) : DEFAULTS.historyCount);
+  $('setHistoryCount').value = String(clamp(Number(cfg.historyCount), 0, 12));
+  $('setSummaryMode').value = cfg.summaryMode === 'off' ? 'off' : 'auto';
   $('threshold').value = String(clamp(cfg.thresholdDb, -70, -20));
   refreshThresholdUi();
   refreshModeUi();
@@ -222,8 +232,10 @@ function syncFormToConfig() {
   cfg.silenceMs = Number.isFinite(silence) ? clamp(silence, 500, 5000) : DEFAULTS.silenceMs;
   $('setSilenceMs').value = String(cfg.silenceMs);
 
-  const hist = Number($('setHistoryCount').value);
-  cfg.historyCount = hist === 2 || hist === 3 ? hist : DEFAULTS.historyCount;
+  const hist = parseInt($('setHistoryCount').value, 10);
+  cfg.historyCount = Number.isFinite(hist) ? clamp(hist, 0, 12) : DEFAULTS.historyCount;
+  $('setHistoryCount').value = String(cfg.historyCount);
+  cfg.summaryMode = $('setSummaryMode') && $('setSummaryMode').value === 'off' ? 'off' : 'auto';
 
   cfg.thresholdDb = clamp(Math.round(Number($('threshold').value)), -70, -20);
   refreshThresholdUi();
@@ -427,6 +439,18 @@ async function startListening() {
   try {
     syncFormToConfig();
     await persistConfig();
+    if (!activeSessionId) {
+      try {
+        const rs = radioSessions();
+        if (rs) {
+          const s = await rs.createSession();
+          await refreshSessionList();
+          await loadSession(s.id);
+        }
+      } catch (e) {
+        /* 会话库不可用时不阻塞监听 */
+      }
+    }
 
     if (!/^https?:\/\//i.test(cfg.asrUrl)) {
       throw new Error('请先在设置里填写合法的本地 Whisper 接口地址（http 或 https）。');
@@ -473,7 +497,9 @@ async function stopListening() {
     try {
       const { captureState } = await chrome.storage.session.get('captureState');
       if (captureState && (captureState.status === 'idle' || captureState.status === 'error')) {
+        const prev = state.status;
         applyState(captureState);
+        if ((prev === 'capturing' || prev === 'starting') && activeSessionId) maybeSummarize(activeSessionId, true);
       }
     } catch (e) {
       /* ignore */
@@ -497,6 +523,336 @@ async function canTranslate() {
   } catch (e) {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 会话（IndexedDB 持久化：会话列表、消息、提示词、摘要）
+// ---------------------------------------------------------------------------
+
+function radioSessions() {
+  return typeof globalThis !== 'undefined' && globalThis.RadioSessions ? globalThis.RadioSessions : null;
+}
+
+function updatePromptState() {
+  const ta = $('sessionPrompt');
+  const st = $('promptState');
+  if (!ta || !st) return;
+  const has = String(ta.value || '').trim().length > 0;
+  st.textContent = has ? '已填写' : '未填写';
+  st.classList.toggle('on', has);
+}
+
+async function refreshSessionList() {
+  const rs = radioSessions();
+  if (!rs) return;
+  try {
+    sessionList = await rs.listSessions();
+  } catch (e) {
+    sessionList = [];
+  }
+  const sel = $('sessionSelect');
+  if (!sel) return;
+  sel.textContent = '';
+  for (const s of sessionList) {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = s.title || '未命名会话';
+    sel.appendChild(opt);
+  }
+  if (activeSessionId) sel.value = activeSessionId;
+}
+
+async function loadSession(id) {
+  const rs = radioSessions();
+  if (!rs || !id) return;
+  const s = await rs.getSession(id);
+  if (!s) return;
+  activeSessionId = s.id;
+  try {
+    await chrome.storage.local.set({ radioActiveSessionId: activeSessionId });
+  } catch (e) {
+    /* ignore */
+  }
+  const sel = $('sessionSelect');
+  if (sel) sel.value = activeSessionId;
+  $('sessionPrompt').value = s.guidePrompt || '';
+  updatePromptState();
+  $('sessionSummary').value = s.summary || '';
+  $('summaryState').textContent = s.summary ? '已生成' : '暂无';
+  $('summaryState').classList.toggle('on', !!s.summary);
+  await renderSessionMessages(activeSessionId);
+}
+
+async function initSessions() {
+  const rs = radioSessions();
+  if (!rs) {
+    $('emptyState').style.display = '';
+    return;
+  }
+  try {
+    const stored = await chrome.storage.local.get('radioActiveSessionId');
+    const want = stored && stored.radioActiveSessionId ? String(stored.radioActiveSessionId) : '';
+    const list = await rs.listSessions();
+    let s = want ? await rs.getSession(want) : null;
+    if (!s) s = list[0] || (await rs.createSession());
+    await loadSession(s.id);
+    await refreshSessionList();
+  } catch (e) {
+    /* 会话库不可用时只显示空状态，不影响翻译本身 */
+    $('emptyState').style.display = '';
+  }
+}
+
+async function renderSessionMessages(id) {
+  const rs = radioSessions();
+  if (!rs) return;
+  let msgs = [];
+  try {
+    msgs = await rs.listMessages(id);
+  } catch (e) {
+    msgs = [];
+  }
+  clearSubtitlesLocal();
+  const tr = msgs.filter((m) => m && m.role === 'translation');
+  for (const m of tr.slice(-MAX_ITEMS)) {
+    upsertSubtitleItem(
+      {
+        id: m.id,
+        ts: m.ts || m.createdAt,
+        raw: m.rawEn || '',
+        translated: m.zh || '',
+        notes: m.notes || '',
+        status: m.status || 'done',
+        error: m.error || ''
+      },
+      { silent: true }
+    );
+  }
+  try {
+    const list = $('subList');
+    list.scrollTop = list.scrollHeight;
+  } catch (e) {
+    /* ignore */
+  }
+  autoScroll = true;
+  unread = 0;
+  $('jumpBtn').hidden = true;
+  stickToBottom();
+}
+
+async function switchSession(id) {
+  if (!id || id === activeSessionId) return;
+  try {
+    await loadSession(id);
+  } catch (e) {
+    showNotice('error', '切换会话失败：' + ((e && e.message) || e));
+  }
+}
+
+async function createNewSession() {
+  const rs = radioSessions();
+  if (!rs) return;
+  try {
+    const s = await rs.createSession();
+    await refreshSessionList();
+    await switchSession(s.id);
+  } catch (e) {
+    showNotice('error', '新建会话失败：' + ((e && e.message) || e));
+  }
+}
+
+async function renameCurrentSession() {
+  const rs = radioSessions();
+  if (!rs || !activeSessionId) return;
+  const s = await rs.getSession(activeSessionId);
+  if (!s) return;
+  const title = window.prompt('会话名称', s.title || '');
+  if (title === null) return;
+  const t = String(title).trim().slice(0, 60);
+  if (!t) return;
+  try {
+    await rs.updateSession(activeSessionId, { title: t, updatedAt: Date.now() });
+    await refreshSessionList();
+  } catch (e) {
+    showNotice('error', '重命名失败：' + ((e && e.message) || e));
+  }
+}
+
+async function deleteCurrentSession() {
+  const rs = radioSessions();
+  if (!rs || !activeSessionId) return;
+  const s = await rs.getSession(activeSessionId);
+  if (!s) return;
+  if (!window.confirm('删除会话「' + (s.title || '') + '」及其全部记录？此操作不可恢复。')) return;
+  try {
+    await rs.deleteSession(activeSessionId);
+    const list = await rs.listSessions();
+    let next = list[0];
+    if (!next) next = await rs.createSession();
+    await refreshSessionList();
+    await loadSession(next.id);
+  } catch (e) {
+    showNotice('error', '删除会话失败：' + ((e && e.message) || e));
+  }
+}
+
+async function savePromptDebounced() {
+  const rs = radioSessions();
+  if (!rs || !activeSessionId) return;
+  updatePromptState();
+  const text = String($('sessionPrompt').value || '');
+  try {
+    await rs.updateSession(activeSessionId, { guidePrompt: text, updatedAt: Date.now() });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// 收到一条字幕：写进会话库（pending→done 按 id 更新），只有当前会话才渲染
+async function handleSubtitleMessage(item) {
+  if (!item) return;
+  const rs = radioSessions();
+  const sid = item.sessionId || activeSessionId || '';
+  if (rs && sid) {
+    try {
+      await rs.upsertMessage(sid, {
+        id: item.id,
+        role: 'translation',
+        rawEn: item.raw || '',
+        zh: item.translated || '',
+        notes: item.notes || '',
+        status: item.status || 'pending',
+        error: item.error || '',
+        mode: item.mode || 'radio',
+        ts: item.ts || Date.now()
+      });
+    } catch (e) {
+      /* 会话被删除等情况忽略，不打断字幕显示 */
+    }
+  }
+  if (sid && sid !== activeSessionId) return;
+  upsertSubtitleItem(item);
+  if (item.status === 'done' && sid) maybeSummarize(sid, false);
+}
+
+// ---------------------------------------------------------------------------
+// 会话摘要：每累积 SUMMARY_EVERY 条新译文，或停止监听时更新一次
+// ---------------------------------------------------------------------------
+
+async function resolvePanelDeepseekKey() {
+  const own = String(cfg.deepseekKey || '').trim().replace(/^Bearer\s+/i, '');
+  if (own) return own;
+  try {
+    const s = (await chrome.storage.local.get('geekSidebarSettings')).geekSidebarSettings;
+    if (!s || typeof s !== 'object') return '';
+    if (s.providers && typeof s.providers === 'object') {
+      const p = s.providers['deepseek-anthropic'];
+      return String((p && p.apiKey) || '').trim();
+    }
+    return String(s.apiKey || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+function normalizeChatUrl(rawUrl) {
+  let url = String(rawUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
+  if (/^https?:\/\/api\.deepseek\.com\/(anthropic(\/v1\/messages)?|v1\/messages)\/?$/i.test(url)) {
+    url = 'https://api.deepseek.com/chat/completions';
+  }
+  return url;
+}
+
+async function requestSummary(session, batch, key) {
+  const lines = [];
+  if (session.summary) {
+    lines.push('【已有摘要（较早内容）】');
+    lines.push(session.summary);
+    lines.push('');
+  }
+  lines.push('【新增对话（按时间顺序）】');
+  batch.forEach((m) => {
+    lines.push('EN: ' + String(m.rawEn || '').slice(0, 400));
+    lines.push('ZH: ' + String(m.zh || '').slice(0, 400));
+  });
+  const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
+  const body = {
+    model,
+    temperature: 0.2,
+    max_tokens: 500,
+    stream: false,
+    messages: [
+      {
+        role: 'system',
+        content:
+          '你是实时翻译会话的摘要助手。把给定的对话压缩成不超过 200 字的中文摘要，供后续翻译参考。保留人物、称呼、专名、术语的固定译法与语气要点，按时间顺序，不编造。只输出摘要正文。'
+      },
+      { role: 'user', content: lines.join('\n') }
+    ]
+  };
+  const res = await fetch(normalizeChatUrl(cfg.deepseekUrl), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) return '';
+  const data = await res.json();
+  const choice = data && data.choices && data.choices[0];
+  const content = String(
+    (choice && choice.message && (choice.message.content || choice.message.reasoning_content)) || ''
+  ).trim();
+  return content.slice(0, 400);
+}
+
+async function summarizeSession(sid, opts) {
+  const force = !!(opts && opts.force);
+  const rs = radioSessions();
+  if (!sid || !rs) return;
+  if (cfg.summaryMode === 'off') return;
+  if (summarizingSessionId) {
+    if (force) pendingForceSummary = sid;
+    return;
+  }
+  summarizingSessionId = sid;
+  try {
+    const s = await rs.getSession(sid);
+    if (!s) return;
+    const msgs = await rs.listMessages(sid);
+    const since = s.summaryUpToSeq || 0;
+    const fresh = msgs.filter(
+      (m) => m && m.role === 'translation' && m.status === 'done' && m.zh && (m.seq || 0) > since
+    );
+    if (!fresh.length) return;
+    if (!force && fresh.length < SUMMARY_EVERY) return;
+    const key = await resolvePanelDeepseekKey();
+    if (!key) return;
+    const batch = fresh.slice(-40);
+    const text = await requestSummary(s, batch, key);
+    if (!text) return;
+    await rs.updateSession(sid, {
+      summary: text,
+      summaryUpToSeq: batch[batch.length - 1].seq || 0,
+      updatedAt: Date.now()
+    });
+    if (sid === activeSessionId) {
+      $('sessionSummary').value = text;
+      $('summaryState').textContent = '已生成';
+      $('summaryState').classList.add('on');
+    }
+  } catch (e) {
+    /* 摘要失败不影响翻译 */
+  } finally {
+    summarizingSessionId = null;
+    if (pendingForceSummary) {
+      const p = pendingForceSummary;
+      pendingForceSummary = null;
+      setTimeout(() => maybeSummarize(p, true), 0);
+    }
+  }
+}
+
+function maybeSummarize(sid, force) {
+  summarizeSession(sid, { force }).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +1091,17 @@ function bindEvents() {
     clearSubtitlesLocal();
     fireAndForget({ type: 'radio:clear-subtitles' });
     try {
+      const rs = radioSessions();
+      if (rs && activeSessionId) {
+        await rs.clearMessages(activeSessionId);
+        $('sessionSummary').value = '';
+        $('summaryState').textContent = '暂无';
+        $('summaryState').classList.remove('on');
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    try {
       await chrome.storage.session.set({ subtitles: [] });
     } catch (e) {
       /* ignore */
@@ -766,6 +1133,21 @@ function bindEvents() {
     setSegmentMode(cfg.segmentMode);
   });
 
+  // 会话栏
+  $('sessionSelect').addEventListener('change', () => switchSession($('sessionSelect').value));
+  $('sessionNewBtn').addEventListener('click', () => createNewSession());
+  $('sessionRenameBtn').addEventListener('click', () => renameCurrentSession());
+  $('sessionDeleteBtn').addEventListener('click', () => deleteCurrentSession());
+  $('sessionPrompt').addEventListener('input', () => {
+    updatePromptState();
+    clearTimeout(promptSaveTimer);
+    promptSaveTimer = setTimeout(savePromptDebounced, 450);
+  });
+  $('sessionPrompt').addEventListener('blur', () => {
+    clearTimeout(promptSaveTimer);
+    savePromptDebounced();
+  });
+
   const settingInputs = [
     'setAsrUrl',
     'setAsrModel',
@@ -773,7 +1155,8 @@ function bindEvents() {
     'setDeepseekKey',
     'setDeepseekModel',
     'setSilenceMs',
-    'setHistoryCount'
+    'setHistoryCount',
+    'setSummaryMode'
   ];
   for (const id of settingInputs) {
     $(id).addEventListener('change', () => {
@@ -867,9 +1250,15 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (sender && sender.id && sender.id !== chrome.runtime.id) return;
 
   if (msg.type === 'radio:capture-state' && msg.state) {
+    const prev = state.status;
+    const next = msg.state.status;
     applyState(msg.state);
+    if ((prev === 'capturing' || prev === 'starting') && (next === 'idle' || next === 'error') && activeSessionId) {
+      // 停止监听后自动更新一次摘要
+      maybeSummarize(activeSessionId, true);
+    }
   } else if (msg.type === 'radio:subtitle' && msg.item) {
-    upsertSubtitleItem(msg.item);
+    handleSubtitleMessage(msg.item);
   } else if (msg.type === 'radio:subtitles-cleared') {
     clearSubtitlesLocal();
   } else if (msg.type === 'radio:level') {
@@ -893,7 +1282,10 @@ async function init() {
     }
     cfg.thresholdDb = clamp(cfg.thresholdDb, -70, -20);
     cfg.silenceMs = clamp(cfg.silenceMs, 500, 5000);
-    cfg.historyCount = Number(cfg.historyCount) === 2 ? 2 : 3;
+    cfg.historyCount = Number.isFinite(Number(cfg.historyCount))
+      ? clamp(Math.round(Number(cfg.historyCount)), 0, 12)
+      : DEFAULTS.historyCount;
+    cfg.summaryMode = cfg.summaryMode === 'off' ? 'off' : 'auto';
     cfg.segmentMode = cfg.segmentMode === 'fixed' ? 'fixed' : 'vad';
     cfg.fixedSegmentMs = Number.isFinite(Number(cfg.fixedSegmentMs))
       ? clamp(Number(cfg.fixedSegmentMs), 3000, 60000)
@@ -915,7 +1307,7 @@ async function init() {
     /* ignore */
   }
   applyState(state);
-  await loadSubtitles();
+  await initSessions();
   await refreshTargetHint();
 }
 

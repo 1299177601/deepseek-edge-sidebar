@@ -1,5 +1,5 @@
 // Node 自测（不依赖浏览器）：纯函数、VAD 切片、WebM 打包、后台控制队列、DOM id 对齐
-// 运行：node tools/selftest.mjs
+// 运行：node test/radio-selftest.mjs
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -66,6 +66,7 @@ const offCtx = {
 };
 vm.createContext(offCtx);
 vm.runInContext(read('radio-terms.js'), offCtx, { filename: 'terms.js' });
+vm.runInContext(read('radio-sessions.js'), offCtx, { filename: 'radio-sessions.js' });
 vm.runInContext(read('radio-offscreen.js'), offCtx, { filename: 'offscreen.js' });
 await sleep(30);
 
@@ -513,6 +514,93 @@ check('translate: salvage JSON translation from reasoning_content', () => {
   assert.equal(r.translation, '收到，去仓库');
   assert.equal(r.notes, '10-4=收到');
   assert.equal(runInOff('JSON.stringify(extractTranslationFromReasoning("no json here"))'), 'null');
+});
+
+check('system prompt carries session guide; user message carries summary, pairs and interjections', () => {
+  const p = runInOff(`buildSystemPrompt('推理游戏实况，旁白自嘲')`);
+  assert.match(p, /本会话背景/);
+  assert.match(p, /推理游戏实况，旁白自嘲/);
+  const u = runInOff(
+    `buildUserMessage('Next line', { summary: '摘要ABC', pairs: [{ rawEn: 'Hello', zh: '你好' }], interjections: [{ question: '谁是主角？', answer: 'InkSpark' }] })`
+  );
+  assert.match(u, /摘要ABC/);
+  assert.match(u, /InkSpark/);
+  assert.match(u, /EN: Hello/);
+  assert.match(u, /ZH: 你好/);
+  assert.match(u, /Next line/);
+});
+
+check('config: historyCount default 6 and clamped to 0..12; summaryMode off honored', () => {
+  const r = JSON.parse(
+    runInOff(`(() => {
+      const def = DEFAULT_CONFIG.historyCount;
+      config = { ...DEFAULT_CONFIG, historyCount: 99, summaryMode: 'off' };
+      syncRuntimeConfig();
+      const off = summaryMode;
+      config = { ...DEFAULT_CONFIG, historyCount: -3, summaryMode: 'weird' };
+      syncRuntimeConfig();
+      const res = { def, hi: 12, lo: 0, off, mode: summaryMode };
+      config = { ...DEFAULT_CONFIG };
+      syncRuntimeConfig();
+      return JSON.stringify(res);
+    })()`)
+  );
+  // hi/lo 用实际 clamp 结果校验
+  const r2 = JSON.parse(
+    runInOff(`(() => {
+      config = { ...DEFAULT_CONFIG, historyCount: 99 };
+      syncRuntimeConfig();
+      const hi = historyCount;
+      config = { ...DEFAULT_CONFIG, historyCount: -3 };
+      syncRuntimeConfig();
+      const lo = historyCount;
+      config = { ...DEFAULT_CONFIG };
+      syncRuntimeConfig();
+      return JSON.stringify({ hi, lo });
+    })()`)
+  );
+  assert.equal(r.def, 6);
+  assert.equal(r.off, 'off');
+  assert.equal(r.mode, 'auto');
+  assert.equal(r2.hi, 12);
+  assert.equal(r2.lo, 0);
+});
+
+await checkAsync('RadioSessions: session CRUD, upsert by id, context assembly (memory fallback)', async () => {
+  assert.equal(runInOff('typeof RadioSessions'), 'object');
+  const res = JSON.parse(
+    await runInOff(`(async () => {
+      const s = await RadioSessions.createSession({ guidePrompt: 'Guide G' });
+      await RadioSessions.upsertMessage(s.id, { id: 'm1', role: 'translation', rawEn: 'Hello', zh: '', status: 'pending', ts: 1 });
+      await RadioSessions.upsertMessage(s.id, { id: 'm1', role: 'translation', rawEn: 'Hello', zh: '你好', status: 'done', ts: 1 });
+      for (let i = 2; i <= 4; i++) await RadioSessions.upsertMessage(s.id, { id: 'm' + i, role: 'translation', rawEn: 'E' + i, zh: 'Z' + i, status: 'done', ts: i });
+      await RadioSessions.upsertMessage(s.id, { role: 'interjection', content: '谁是主角？' });
+      await RadioSessions.upsertMessage(s.id, { role: 'assistant', content: 'InkSpark' });
+      await RadioSessions.upsertMessage(s.id, { id: 'm5', role: 'translation', rawEn: 'Late', zh: '', status: 'error' });
+      const msgs = await RadioSessions.listMessages(s.id);
+      const ctx = await RadioSessions.getContext(s.id, { maxPairs: 2 });
+      await RadioSessions.updateSession(s.id, { summary: 'SUMMARY' });
+      const ctx2 = await RadioSessions.getContext(s.id, { maxPairs: 2 });
+      const list = await RadioSessions.listSessions();
+      await RadioSessions.clearMessages(s.id);
+      const afterClear = await RadioSessions.getContext(s.id, { maxPairs: 2 });
+      await RadioSessions.deleteSession(s.id);
+      const gone = await RadioSessions.getSession(s.id);
+      return JSON.stringify({ count: msgs.length, seqs: msgs.map(m => m.seq), ctx, ctx2, sessions: list.length, afterClear, gone });
+    })()`)
+  );
+  assert.equal(res.count, 7);
+  assert.deepEqual(res.seqs, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(res.ctx.guidePrompt, 'Guide G');
+  assert.deepEqual(res.ctx.pairs.map((p) => p.rawEn), ['E3', 'E4']);
+  assert.equal(res.ctx.interjections[0].question, '谁是主角？');
+  assert.equal(res.ctx.interjections[0].answer, 'InkSpark');
+  assert.equal(res.ctx.summary, '');
+  assert.equal(res.ctx2.summary, 'SUMMARY');
+  assert.ok(res.sessions >= 1);
+  assert.deepEqual(res.afterClear.pairs, []);
+  assert.equal(res.afterClear.summary, '');
+  assert.equal(res.gone, null);
 });
 
 check('manifest: JSON valid and referenced files exist', () => {

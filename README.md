@@ -54,10 +54,16 @@ Edge 侧边栏 AI 聊天扩展（Manifest V3，纯 HTML / CSS / JS，无构建�
   - 切段模式可在面板顶部切换：**电台模式**（上面的静音触发逻辑，默认）与**视频模式**（按固定时长窗口切段，时长可配 3–60 秒，默认 10 秒；不依赖静音，但窗口内基本低于阈值、没有人声时会自动跳过不送转写）；两种模式共用同一个电平阈值与电平表，适合连续讲话的视频/播客类音频
   - 视频模式做重叠与衔接：相邻窗口重叠约 2 秒（上一窗口尾部 8 个 250ms 分片放进下一段开头，每段仍是 header + cluster 的合法 WebM）；转写时把上一段尾部文本作为 Whisper 的 `prompt` 字段，转写后自动去掉当前段开头与上一段结尾重复的词（先做「完全对齐」匹配；再做错位匹配：取两段之间最长的公共连续词片段，贴上一段结尾或贴当前段开头时 ≥2 词即删，两端都不贴时需 ≥5 词以防误删 `thank you for` 这类常见短语；整段都是重复则跳过不显示）；并清理窗口切边产生的截断残词（如 `li-` 这类以字母+连字符结尾的半词，按原样发出去时变成「...and」而不是「...and li-」）
   - 分片发到本地 Whisper 兼容接口（默认 `http://127.0.0.1:8010/v1/audio/transcriptions`，模型默认 `small`，URL 与模型名可配）转写为英文；转写按原顺序合并，乱序返回的片段自动丢弃或按序拼接。默认端口用 8010 而非 8000，是因为本机 8000 上 whisper 的 `127.0.0.1` 监听与文明6 MCP（`civ_mcp`）的 `0.0.0.0` 监听重叠，浏览器请求偶发被 civ_mcp 接走返回 404；已保存的旧默认 8000 地址会在扩展加载时自动迁到 8010 并写回存储，用户自定义的其他地址不受影响
-  - 调用 DeepSeek（默认 `https://api.deepseek.com/chat/completions`，模型默认 `deepseek-chat`）把英文调度文本翻译成自然中文，并带上最近 1–4 条（默认 2 条）英文历史作为上下文；内置美国警用无线电术语解读（10-codes、Code 1/2/3、BOLO 等），译文下方可展开「术语解读」
+  - 调用 DeepSeek（默认 `https://api.deepseek.com/chat/completions`，模型默认 `deepseek-chat`）把英文调度/字幕文本翻译成自然中文（不再限定警用文本，内置警用术语仍会解读），**翻译上下文按会话管理**：
+    - 电台/视频字幕按会话保存到本机 IndexedDB（`radioTranslateSessions`）：首次进入自动建一个会话，可重命名、切换、删除；切换后字幕区显示该会话的历史消息，新会话不会串上下文
+    - 每个会话可写一段「本会话提示词」（例如视频背景、人物名、风格要求），随会话保存，修改后下一句起生效，并放进每次翻译的 system 提示里
+    - 每次翻译发给模型的内容＝固定系统提示词 + 本会话提示词 +（摘要模式）会话摘要 + 最近 N 条已完成的双语上下文（N 默认 6，可在设置改 0–12）+ 当前片段 +（可选）插话问答；更早的内容只留在本机，不再逐条发给模型
+    - **增量摘要**：每新增 20 条已完成译文、或停止监听后，用当前 DeepSeek 模型把「上次摘要之后的新译文」压缩成不超过 200 字的摘要并续写回会话（`summaryUpToSeq` 记录覆盖到哪一条；失败时保留旧摘要，下次停止监听会重试）。设置里选「不带摘要（省 token）」则不生成摘要，只发会话提示词 + 最近 N 条；开关只影响后续翻译，不会对旧会话做批量压缩
+    - 会话记录与摘要只存本机；DeepSeek 每次只收到上下文窗口里的内容
+  - 内置美国警用无线电术语解读（10-codes、Code 1/2/3、BOLO 等），译文下方可展开「术语解读」
   - 字幕区滚动展示英文原文 + 中文译文；顶栏可清空当前字幕。默认自动贴底跟随：新字幕到达、中文译文渲染把条目撑高时都会滚到最新；用户用滚轮/鼠标/触摸接管后立即停止跟随并取消排队的自动滚动，不与用户抢滚动权限，新字幕只累计成「↓ N 条新字幕」按钮，点它或自己滚回最底部才恢复跟随
-  - 所有配置持久化在 `chrome.storage.local`（键名 `radioAsrUrl`、`radioAsrModel`、`radioDeepseekUrl`、`radioDeepseekKey`、`radioDeepseekModel`、`radioThresholdDb`、`radioSilenceMs`、`radioHistoryCount`、`radioSegmentMode`、`radioFixedSegmentMs`）；DeepSeek Key 可单独填，留空时复用主设置里 DeepSeek（Anthropic 兼容）协议的 Key，不复制到电台存储
-  - 捕获状态与字幕存在 `chrome.storage.session`，浏览器重启后清空
+  - 所有配置持久化在 `chrome.storage.local`（键名 `radioAsrUrl`、`radioAsrModel`、`radioDeepseekUrl`、`radioDeepseekKey`、`radioDeepseekModel`、`radioThresholdDb`、`radioSilenceMs`、`radioHistoryCount`、`radioSummaryMode`、`radioSegmentMode`、`radioFixedSegmentMs`、`radioActiveSessionId`）；DeepSeek Key 可单独填，留空时复用主设置里 DeepSeek（Anthropic 兼容）协议的 Key，不复制到电台存储
+  - 捕获状态与当前字幕列表存在 `chrome.storage.session`（浏览器重启后清空）；电台会话、全部消息与摘要存在本机 IndexedDB（`radioTranslateSessions`），关掉浏览器再开也还在，手动「清空」只清当前会话的消息并把该会话摘要一并清空
 
 ## 安装（Edge 开发者模式）
 
@@ -130,6 +136,7 @@ edge-ai-sidebar/
 ├─ memory-store.js        IndexedDB 持久化
 ├─ memory-ui.js           记忆面板渲染与交互（卡片 / 记忆 / 候选 / 数据）
 ├─ radio-terms.js         警用无线电术语表（10-codes、Code 1/2/3、BOLO 等）与系统提示词
+├─ radio-sessions.js      电台/视频字幕的会话持久化与上下文组装（IndexedDB，带内存兜底，可单测）
 ├─ radio-offscreen.html   电台离屏文档
 ├─ radio-offscreen.js     tabCapture 音频流、本地回放、Web Audio VAD、webm/opus 打包、Whisper 转写、DeepSeek 翻译
 ├─ radio-panel.js         电台面板逻辑（启停、灵敏度滑块、实时电平、双语字幕、设置持久化），挂在 Shadow DOM 中
@@ -164,11 +171,12 @@ node --check providers.js
 node --check radio-offscreen.js
 node --check radio-panel.js
 node --check radio-terms.js
-node test/radio-selftest.mjs    # 电台自测：译文解析/过滤/提示词/VAD/打包/background 队列/DOM id 对齐/manifest 引用
+node --check radio-sessions.js
+node test/radio-selftest.mjs    # 电台自测：译文解析/过滤/提示词/会话/摘要/VAD/打包/background 队列/DOM id 对齐/manifest 引用
 node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到端冒烟，需要 Edge 在默认安装路径
 ```
 
-`test/radio-selftest.mjs` 在 Node 的 `vm` 里加载 `radio-terms.js` 与 `radio-offscreen.js`（桩掉 chrome 与 fetch），验证译文 JSON 解析与兜底、纯非语音片段过滤、系统提示词与历史上下文拼接、术语表结构、VAD 起音/1.2s 静音切片、视频模式固定窗口切段与静音窗口跳过、相邻窗口 2 秒重叠打包（文件头只出现一次）、重叠文本去重（完全对齐 + 错位最长公共片段 + 截断残词清理）与 Whisper prompt 传递、WebM 打包（文件头只出现一次 + 预卷缓冲）、background 的启动/停止/重复启动/启动失败串行队列、侧栏 `$('id')` 与 sidepanel.html 中 id 的对齐、manifest 引用文件存在，共 34 项。
+`test/radio-selftest.mjs` 在 Node 的 `vm` 里加载 `radio-terms.js`、`radio-sessions.js` 与 `radio-offscreen.js`（桩掉 chrome 与 fetch），验证译文 JSON 解析与兜底、纯非语音片段过滤、系统提示词与本会话提示词/摘要/双语上下文/插话的拼接、术语表结构、VAD 起音/1.2s 静音切片、视频模式固定窗口切段与静音窗口跳过、相邻窗口 2 秒重叠打包（文件头只出现一次）、重叠文本去重（完全对齐 + 错位最长公共片段 + 截断残词清理）与 Whisper prompt 传递、WebM 打包（文件头只出现一次 + 预卷缓冲）、background 的启动/停止/重复启动/启动失败串行队列、侧栏 `$('id')` 与 sidepanel.html 中 id 的对齐、manifest 引用文件存在；以及本轮新增：历史条数默认 6 且夹取 0–12、摘要模式关闭、会话模块的增删改查与按 id 去重、摘要 + 最近 N 对 + 插话的上下文组装，共 37 项。
 
 `test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化、协议适配层（设置里切换 OpenAI 兼容协议、分协议保存、OpenAI 请求构造 / 流式 / usage 归一化、思考档位禁用），共 22 项，不会消耗真实 API Key。
 
@@ -194,13 +202,15 @@ node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到�
 - 后续可扩展：划词提问（`contextMenus` / 右键菜单）、多标签页内容读取、Markdown 渲染、选中历史会话继续、模型下拉预设。
 - 电台翻译需要 Chrome / Edge **116+**（offscreen document、sidePanel 与 `chrome.tabCapture.getMediaStreamId`）。侧边栏由点击工具栏图标打开（`action.onClicked` → `chrome.sidePanel.open`），**当前窗口的活动标签页**就是收音目标，因此要先在要翻译的标签页点扩展图标（图标不在工具栏时：点地址栏旁的「扩展」拼图菜单 → DeepSeek Edge Sidebar）授予 `activeTab` 权限，再在侧栏点顶栏无线电图标 → 「开始监听」。捕获中切换标签页不会自动换源；停止后在目标页重新开始即可。
 - 视频/播客场景：活动标签页里是连续讲话的音频时，在面板顶部把切段模式切到「视频模式」，按需改「切段时长」（3–60 秒），再点「开始监听」。每到一个窗口边界就把该窗口的音频（连同上一窗口末尾约 2 秒的重叠音频）打包成一段 webm/opus 送给 Whisper 转写并翻译，段与段之间不依赖静音；转写请求附带上一段尾部文本作为 `prompt`（OpenAI 兼容的可选字段，本地 whisper-server 已支持；不支持该字段的服务端会忽略它），转写后把当前段开头与上一段结尾重复的词去掉（完全对齐至少 2 个词；错位重复取最长公共连续词片段：贴上一段结尾或当前段开头时 ≥2 词即删，两端都不贴时需 ≥5 词；整段都是重复内容则跳过不显示）；窗口切边产生的截断残词（字母后跟连字符的半词）会被清理；电平低于当前阈值的静音窗口直接跳过、不参与衔接。切换模式或改时长立即生效（未完成的当前片段会清空重来）。
+- 会话与摘要（本轮新增）：字幕面板上方是会话栏（下拉选择 / 新建 / 改名 / 删除）与本会话提示词；历史消息与摘要存在本机 IndexedDB，捕获停止后仍可回看。默认策略是「摘要 + 最近 6 条」：收到新译文时若距上次摘要已有 ≥20 条完成的，或监听停止，就用当前 DeepSeek 模型对新增部分做一次增量摘要（≤200 字），翻译时把摘要与最近 N 条已完成的双语上下文发给模型；历史条数在设置里改（0–12），「不带摘要（省 token）」只发提示词 + 最近 N 条。摘要请求本身也会消耗少量 token；请求失败或没配 Key 时翻译不受影响，只是不留摘要。
+- 尚未实现：翻译请求插话重试（打断当前解释）与翻译队列上限（连续产出时的积压保护）留待后续版本。
 - 只能抓取普通网页 / 可注入页面的标签页；`edge://`、扩展页、商店等内置页面不能捕获。标签页必须正在发声，否则拿不到音频流。侧边栏页面自身被捕获时可能是静音的（音频在 offscreen 中播放）。
 - 本地 Whisper 接口需要返回 `{"text": "..."}` 的 OpenAI 兼容格式；默认 `small` 是英文模型。转写请求从 offscreen 发出，`host_permissions` 默认只覆盖 `127.0.0.1`、`localhost` 与 `api.deepseek.com`；若把 ASR 或 DeepSeek 地址改到别的主机，会弹出权限申请，拒绝则请求失败。视频模式附带的 `prompt` 字段是可选的：服务端不支持时忽略即可，不影响转写。
 - 术语解读是「辅助理解」：10-code 在不同警局含义不同，翻译结果仅供参考，不能作为执法或行动依据；工具只做英文 → 中文，不自动翻译中文输入。
 
 ## 隐私与数据
 
-- API Key、会话历史、设置只保存在本机浏览器的 `chrome.storage.local`；记忆数据只保存在本机 `IndexedDB`。
+- API Key、聊天会话历史、设置只保存在本机浏览器的 `chrome.storage.local`；记忆数据与电台/视频翻译的会话、消息、摘要只保存在本机 `IndexedDB`。
 - 扩展没有任何统计或遥测。网络请求只会发往你在设置里配置的接口地址（默认 `https://api.deepseek.com`；切换到 OpenAI 兼容协议则为对应 Base URL），内容包含你的消息，以及（开启或触发时）记忆注入、当前网页正文与截图；自动摘要开启时会额外发送一条摘要请求。
 - 密钥不写在代码里，由使用者自己在设置页填写；全部代码都在本仓库中，可直接审查。
 
