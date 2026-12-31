@@ -36,6 +36,7 @@ async function checkAsync(name, fn) {
 // ---------------------------------------------------------------------------
 const perf = { now: () => 0 };
 const messages = [];
+const offMessageListeners = [];
 const offCtx = {
   console,
   setTimeout,
@@ -51,7 +52,11 @@ const offCtx = {
   fetch: undefined,
   chrome: {
     runtime: {
-      onMessage: { addListener: () => {} },
+      onMessage: {
+        addListener: (fn) => {
+          offMessageListeners.push(fn);
+        }
+      },
       sendMessage: (msg, cb) => {
         messages.push(msg);
         if (typeof cb === 'function') cb();
@@ -68,6 +73,9 @@ vm.createContext(offCtx);
 vm.runInContext(read('radio-terms.js'), offCtx, { filename: 'terms.js' });
 vm.runInContext(read('radio-sessions.js'), offCtx, { filename: 'radio-sessions.js' });
 vm.runInContext(read('radio-offscreen.js'), offCtx, { filename: 'offscreen.js' });
+// 前面的用例会 stub 掉 translateText，这里保留一份真实的引用给后面走完整翻译链路的用例。
+vm.runInContext('globalThis.__origTranslateText = translateText;', offCtx);
+vm.runInContext('globalThis.__origRunQueue = runQueue;', offCtx);
 await sleep(30);
 
 const runInOff = (code) => vm.runInContext(code, offCtx);
@@ -601,6 +609,160 @@ await checkAsync('RadioSessions: session CRUD, upsert by id, context assembly (m
   assert.deepEqual(res.afterClear.pairs, []);
   assert.equal(res.afterClear.summary, '');
   assert.equal(res.gone, null);
+});
+
+check('interjection: prompt carries guide, summary, pairs and the question', () => {
+  const out = JSON.parse(
+    runInOff(`JSON.stringify(buildInterjectionMessages('BOLO 是什么意思？', { guidePrompt: 'G-ask', summary: 'S-ask', pairs: [{ rawEn: 'Prev E', zh: '前一句' }] }, 'G-ask'))`)
+  );
+  assert.equal(out[0].role, 'system');
+  assert.equal(out[1].role, 'user');
+  assert.equal(out[1].content, 'BOLO 是什么意思？');
+  const sys = out[0].content;
+  assert.match(sys, /G-ask/);
+  assert.match(sys, /S-ask/);
+  assert.match(sys, /Prev E/);
+  assert.match(sys, /前一句/);
+});
+
+check('translate: resolveChatEndpoint corrects anthropic URLs and keeps custom URLs', () => {
+  const r = JSON.parse(
+    runInOff(`JSON.stringify([
+      resolveChatEndpoint({ deepseekUrl: 'https://api.deepseek.com/anthropic' }),
+      resolveChatEndpoint({ deepseekUrl: 'https://api.deepseek.com/chat/completions' }),
+      resolveChatEndpoint({ deepseekUrl: 'http://localhost:9000/v1/chat/completions' }),
+      resolveChatEndpoint({})
+    ])`)
+  );
+  assert.deepEqual(r, [
+    'https://api.deepseek.com/chat/completions',
+    'https://api.deepseek.com/chat/completions',
+    'http://localhost:9000/v1/chat/completions',
+    'https://api.deepseek.com/chat/completions'
+  ]);
+});
+
+await checkAsync('interjection: listener rejects when not capturing / busy / empty question', async () => {
+  const askOffscreen = (msg) =>
+    new Promise((resolve) => {
+      offMessageListeners[0](msg, {}, (res) => resolve(JSON.parse(JSON.stringify(res))));
+    });
+  runInOff('capturingActive = false; interjectionBusy = false;');
+  let r = await askOffscreen({ type: 'radio:ask', question: 'hi' });
+  assert.deepEqual(r, { ok: false, error: '未在监听中，无法插话' });
+  runInOff('capturingActive = true; interjectionBusy = true;');
+  r = await askOffscreen({ type: 'radio:ask', question: 'hi' });
+  assert.deepEqual(r, { ok: false, error: '上一条插话还在回答中，请稍候' });
+  runInOff('capturingActive = true; interjectionBusy = false;');
+  r = await askOffscreen({ type: 'radio:ask', question: '   ' });
+  assert.deepEqual(r, { ok: false, error: '问题不能为空' });
+  runInOff('capturingActive = false;');
+});
+
+await checkAsync('interjection: aborts the in-flight translation, answers with session context, then re-queues the translation', async () => {
+  const st = { calls: [] };
+  offCtx.fetch = (url, opts) => {
+    st.calls.push({ url, body: JSON.parse(opts.body) });
+    if (st.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    }
+    const content = st.calls.length === 2 ? '主角是 InkSpark' : '{"translation":"你好世界","notes":""}';
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) });
+  };
+  offCtx.__fetchState = st;
+  const base = messages.length;
+  try {
+    const raw = await runInOff(`(async () => {
+      config = { ...DEFAULT_CONFIG, deepseekKey: 'sk-test' };
+      summaryMode = 'auto'; historyCount = 6;
+      activeSession = 77; capturingActive = true;
+      queue = []; processing = false; interjectionBusy = false; interjectionWaiters = []; translationController = null;
+      runQueue = __origRunQueue;
+      const s = await RadioSessions.createSession({ guidePrompt: 'G-ask' });
+      await RadioSessions.updateSession(s.id, { summary: 'SUM-ASK' });
+      await RadioSessions.upsertMessage(s.id, { id: 'tm1', role: 'translation', rawEn: 'Prev line', zh: '上一句', status: 'done', ts: 1 });
+      const item = { id: 'sub-x', ts: 1, raw: 'Hello', translated: '', notes: '', status: 'pending', error: '', sessionId: s.id, mode: 'radio' };
+      const job = { blob: null, ts: 1, fixed: false, overlap: false, resume: { item, raw: 'Hello' } };
+      const __ot = __origTranslateText;
+      translateText = async function (...a) {
+        return await __ot.apply(null, a);
+      };
+      let __p1err = null;
+      const p1 = processSegment(job, 77).catch((e) => { __p1err = e; throw e; });
+      for (let i = 0; i < 100 && __fetchState.calls.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+      const controller = translationController;
+      if (!controller) {
+        await p1.catch(() => {});
+        throw new Error('translation controller was not set; calls=' + __fetchState.calls.length + '; p1err=' + (__p1err && __p1err.message));
+      }
+      interjectionBusy = true;
+      const pAsk = runInterjection({ id: 'ask-1', question: '谁是主角？', sessionId: s.id });
+      const aborted = controller.signal.aborted;
+      const reason = controller.signal.reason;
+      await p1;
+      const requeued = queue.length;
+      const requeuedRaw = queue[0] && queue[0].resume ? queue[0].resume.raw : '';
+      await pAsk;
+      releaseInterjection();
+      await runQueue();
+      return JSON.stringify({ aborted, reason, requeued, requeuedRaw });
+    })()`);
+    const r = JSON.parse(raw);
+    assert.equal(r.aborted, true);
+    assert.equal(r.reason, 'interjection');
+    assert.equal(r.requeued, 1);
+    assert.equal(r.requeuedRaw, 'Hello');
+    assert.equal(st.calls.length, 3);
+    // 第 2 次调用是插话：带着会话提示词、摘要、最近双语和问题本身
+    const askCall = st.calls[1];
+    assert.equal(askCall.url, 'https://api.deepseek.com/chat/completions');
+    assert.equal(askCall.body.messages[1].content, '谁是主角？');
+    const sys = askCall.body.messages[0].content;
+    assert.match(sys, /G-ask/);
+    assert.match(sys, /SUM-ASK/);
+    assert.match(sys, /Prev line/);
+    assert.match(sys, /上一句/);
+    // 第 3 次调用是重试的翻译：仍是原来的英文片段，没有重新转写
+    assert.equal(st.calls[2].body.messages[1].content.includes('Hello'), true);
+    assert.equal(st.calls[2].body.max_tokens, 600);
+    const after = messages.slice(base);
+    const ask = after.filter((m) => m.type === 'radio:interjection');
+    assert.equal(ask.length, 1);
+    assert.equal(ask[0].status, 'done');
+    assert.equal(ask[0].answer, '主角是 InkSpark');
+    assert.equal(ask[0].id, 'ask-1');
+    const subs = after.filter((m) => m.type === 'radio:subtitle' && m.item && m.item.id === 'sub-x');
+    assert.ok(subs.length >= 1);
+    const last = subs[subs.length - 1].item;
+    assert.equal(last.status, 'done');
+    assert.equal(last.translated, '你好世界');
+  } finally {
+    offCtx.fetch = undefined;
+    runInOff('translateText = __origTranslateText; capturingActive = false; activeSession = 0; queue = []; processing = false; interjectionBusy = false; interjectionWaiters = []; translationController = null;');
+  }
+});
+
+await checkAsync('interjection: translation queue waits until the interjection finishes', async () => {
+  const r = JSON.parse(
+    await runInOff(`(async () => {
+      interjectionBusy = true; interjectionWaiters = [];
+      let resumed = false;
+      waitForInterjection().then(() => { resumed = true; });
+      const before = resumed;
+      await Promise.resolve();
+      const stillBefore = resumed;
+      releaseInterjection();
+      await new Promise((r) => setTimeout(r, 0));
+      return JSON.stringify({ before, stillBefore, resumed, busy: interjectionBusy });
+    })()`)
+  );
+  assert.deepEqual(r, { before: false, stillBefore: false, resumed: true, busy: false });
 });
 
 check('manifest: JSON valid and referenced files exist', () => {

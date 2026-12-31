@@ -105,6 +105,12 @@ let queue = [];
 let history = [];
 let currentController = null;
 let controlChain = Promise.resolve();
+// 插话纠错：监听中用户插问一句（纠错 / 确认），会抢占当前正在进行的翻译请求（不打断 ASR，
+// 转写很快），回答广播给侧栏；插话进行中，翻译队列会等它答完再继续，避免两条回复抢路。
+let translationController = null; // 只指向翻译阶段的 controller（插话时只打断它）
+let interjectionBusy = false;
+let interjectionWaiters = [];
+let askController = null;
 
 // 字幕持久化
 let subtitles = [];
@@ -321,6 +327,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } catch (e) {
       /* ignore */
     }
+    return;
+  }
+
+  // 插话纠错：用户在监听中向模型提问（纠正译名 / 确认漏听 / 问词义）。
+  if (msg.type === 'radio:ask') {
+    const question = String(msg.question || '').trim().slice(0, 500);
+    if (!capturingActive) {
+      try {
+        sendResponse({ ok: false, error: '未在监听中，无法插话' });
+      } catch (e) {
+        /* ignore */
+      }
+      return;
+    }
+    if (interjectionBusy) {
+      try {
+        sendResponse({ ok: false, error: '上一条插话还在回答中，请稍候' });
+      } catch (e) {
+        /* ignore */
+      }
+      return;
+    }
+    if (!question) {
+      try {
+        sendResponse({ ok: false, error: '问题不能为空' });
+      } catch (e) {
+        /* ignore */
+      }
+      return;
+    }
+    interjectionBusy = true;
+    try {
+      sendResponse({ ok: true });
+    } catch (e) {
+      /* ignore */
+    }
+    const id = String(msg.id || '');
+    const sessionId = msg.sessionId || '';
+    runInterjection({ id, question, sessionId })
+      .catch(() => {})
+      .finally(() => releaseInterjection());
     return;
   }
 
@@ -678,6 +725,9 @@ async function runQueue() {
   try {
     while (queue.length > 0) {
       if (mySession !== activeSession) break;
+      // 插话优先：用户正在等回答时，翻译先让路
+      if (interjectionBusy) await waitForInterjection();
+      if (mySession !== activeSession) break;
       const job = queue.shift();
       await processSegment(job, mySession);
       if (mySession !== activeSession) break;
@@ -983,6 +1033,18 @@ async function resolveDeepseekKey(rawKey) {
   }
 }
 
+// DeepSeek chat 补全地址：电台翻译与插话共用。
+// 电台翻译/插话都走 OpenAI 兼容的 chat/completions 协议。若用户把主侧栏设置里的
+// Anthropic 协议 Base URL（…/anthropic 或 …/anthropic/v1/messages）抄了过来，
+// 自动纠正到官方 chat 补全地址，避免 404/400。
+function resolveChatEndpoint(cfg) {
+  let url = String((cfg && cfg.deepseekUrl) || '').trim() || 'https://api.deepseek.com/chat/completions';
+  if (/^https?:\/\/api\.deepseek\.com\/(anthropic(\/v1\/messages)?|v1\/messages)\/?$/i.test(url)) {
+    url = 'https://api.deepseek.com/chat/completions';
+  }
+  return url;
+}
+
 async function translateText(raw, hist, cfg, signal) {
   const key = await resolveDeepseekKey(cfg.deepseekKey);
   if (!key) {
@@ -993,13 +1055,7 @@ async function translateText(raw, hist, cfg, signal) {
         '）：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。'
     );
   }
-  let url = String(cfg.deepseekUrl || '').trim() || 'https://api.deepseek.com/chat/completions';
-  // 电台翻译走 OpenAI 兼容的 chat/completions 协议。若用户把主侧栏设置里的
-  // Anthropic 协议 Base URL（…/anthropic 或 …/anthropic/v1/messages）抄了过来，
-  // 自动纠正到官方 chat 补全地址，避免 404/400。
-  if (/^https?:\/\/api\.deepseek\.com\/(anthropic(\/v1\/messages)?|v1\/messages)\/?$/i.test(url)) {
-    url = 'https://api.deepseek.com/chat/completions';
-  }
+  const url = resolveChatEndpoint(cfg);
   const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
   const ctx = Array.isArray(hist) ? { pairs: hist } : hist && typeof hist === 'object' ? hist : {};
   const messages = [
@@ -1125,63 +1181,76 @@ async function processSegment(job, session) {
   if (session !== activeSession) return;
   const cfg = { ...config };
 
-  // 视频模式：把上一段的尾部文本作为 Whisper 的 prompt 帮助衔接（重叠音频也已在本段开头）；
-  // 电台模式不带 prompt，也不做文本去重。
-  const isFixed = !!job.fixed;
-  const whisperPrompt = isFixed && job.overlap ? String(prevTranscriptTail || '').slice(-600) : '';
-
-  // 第一步：本地 Whisper
   let raw = '';
-  const c1 = makeController();
-  try {
-    raw = await transcribe(job.blob, cfg, c1.signal, whisperPrompt);
-  } catch (err) {
-    if (session !== activeSession || (err && err.name === 'AbortError')) return;
-    if (isFixed) prevTranscriptTail = '';
-    broadcast({ type: 'radio:notice', level: 'error', text: '转写失败：' + String((err && err.message) || err) });
-    return;
-  } finally {
-    releaseController(c1);
-  }
-  if (session !== activeSession) return;
-  raw = cleanTranscript(raw);
-  if (isFixed) {
-    const previous = prevTranscriptTail;
-    // 先更新：下一段拿本段原始转写（去掉结尾残词）做去重 / 当 prompt。
-    const rawForTail = raw && !shouldIgnoreTranscript(raw) ? trimDanglingTail(raw) : '';
-    prevTranscriptTail = rawForTail;
-    if (job.overlap && previous && rawForTail) {
-      raw = cleanTranscript(stripOverlap(previous, raw));
-    }
-    // 本段处于窗口边界，结尾可能同样留下半截词。
-    raw = trimDanglingTail(raw);
-  } else {
-    prevTranscriptTail = '';
-  }
-  if (!raw || shouldIgnoreTranscript(raw)) return;
+  let item = null;
 
-  // 当前会话 id：有会话时，提示词 / 摘要 / 最近上下文 / 插话都从会话库里取。
-  const activeSid = await readActiveSessionId();
-  const item = {
-    id: nextSubtitleId(),
-    ts: job.ts || Date.now(),
-    raw,
-    translated: '',
-    notes: '',
-    status: 'pending',
-    error: '',
-    sessionId: activeSid,
-    mode: isFixed ? 'video' : 'radio'
-  };
-  upsertSubtitle({ ...item });
+  if (job && job.resume && job.resume.item) {
+    // 插话抢占后重试：ASR 与字幕条目都已就绪，只重新翻译，不重复转写。
+    raw = String(job.resume.raw || '');
+    item = { ...job.resume.item };
+  } else {
+    // 视频模式：把上一段的尾部文本作为 Whisper 的 prompt 帮助衔接（重叠音频也已在本段开头）；
+    // 电台模式不带 prompt，也不做文本去重。
+    const isFixed = !!job.fixed;
+    const whisperPrompt = isFixed && job.overlap ? String(prevTranscriptTail || '').slice(-600) : '';
+
+    // 第一步：本地 Whisper
+    const c1 = makeController();
+    try {
+      raw = await transcribe(job.blob, cfg, c1.signal, whisperPrompt);
+    } catch (err) {
+      if (session !== activeSession || (err && err.name === 'AbortError')) return;
+      if (isFixed) prevTranscriptTail = '';
+      broadcast({ type: 'radio:notice', level: 'error', text: '转写失败：' + String((err && err.message) || err) });
+      return;
+    } finally {
+      releaseController(c1);
+    }
+    if (session !== activeSession) return;
+    raw = cleanTranscript(raw);
+    if (isFixed) {
+      const previous = prevTranscriptTail;
+      // 先更新：下一段拿本段原始转写（去掉结尾残词）做去重 / 当 prompt。
+      const rawForTail = raw && !shouldIgnoreTranscript(raw) ? trimDanglingTail(raw) : '';
+      prevTranscriptTail = rawForTail;
+      if (job.overlap && previous && rawForTail) {
+        raw = cleanTranscript(stripOverlap(previous, raw));
+      }
+      // 本段处于窗口边界，结尾可能同样留下半截词。
+      raw = trimDanglingTail(raw);
+    } else {
+      prevTranscriptTail = '';
+    }
+    if (!raw || shouldIgnoreTranscript(raw)) return;
+
+    // 当前会话 id：有会话时，提示词 / 摘要 / 最近上下文 / 插话都从会话库里取。
+    const activeSid = await readActiveSessionId();
+    item = {
+      id: nextSubtitleId(),
+      ts: job.ts || Date.now(),
+      raw,
+      translated: '',
+      notes: '',
+      status: 'pending',
+      error: '',
+      sessionId: activeSid,
+      mode: isFixed ? 'video' : 'radio'
+    };
+    upsertSubtitle({ ...item });
+  }
+
+  // 用户正在插话（或刚打断重建队列）：等插话回答完成再继续翻译，避免两条回复抢路。
+  if (interjectionBusy) await waitForInterjection();
+  if (session !== activeSession) return;
 
   // 第二步：DeepSeek（会话提示词 + 滚动摘要 + 最近 historyCount 条已完成翻译）
   let ctx = null;
-  if (activeSid) {
+  const sidForCtx = item.sessionId || (await readActiveSessionId());
+  if (sidForCtx) {
     try {
       const rs = typeof globalThis !== 'undefined' ? globalThis.RadioSessions : null;
       if (rs && typeof rs.getContext === 'function') {
-        ctx = await rs.getContext(activeSid, { maxPairs: historyCount });
+        ctx = await rs.getContext(sidForCtx, { maxPairs: historyCount });
       }
     } catch (e) {
       ctx = null;
@@ -1191,12 +1260,20 @@ async function processSegment(job, session) {
   const histOrCtx = ctx || (historyCount > 0 ? history.slice(-historyCount) : []);
   if (session !== activeSession) return;
   const c2 = makeController();
+  translationController = c2;
   let result;
   try {
     // 翻译时重读最新配置：ASR 转写期间用户在设置里刚填好的 Key / URL 也能赶上这一句。
     result = await translateText(raw, histOrCtx, { ...config }, c2.signal);
   } catch (err) {
-    if (session !== activeSession || (err && err.name === 'AbortError')) return;
+    if (session !== activeSession) return;
+    if (err && err.name === 'AbortError') {
+      if (c2.signal && c2.signal.reason === 'interjection') {
+        // 插话抢占了这次翻译：放回队首，等插话回答完再翻（不显示失败）。
+        queue.unshift({ ...job, resume: { item, raw } });
+      }
+      return;
+    }
     item.status = 'error';
     item.error = '翻译失败：' + String((err && err.message) || err);
     upsertSubtitle({ ...item });
@@ -1204,6 +1281,7 @@ async function processSegment(job, session) {
     if (history.length > 12) history.shift();
     return;
   } finally {
+    if (translationController === c2) translationController = null;
     releaseController(c2);
   }
   if (session !== activeSession) return;
@@ -1216,6 +1294,137 @@ async function processSegment(job, session) {
   history.push({ raw, translation: result.translation });
   if (history.length > 12) history.shift();
   broadcast({ type: 'radio:notice', level: 'clear', text: '' });
+}
+
+// ---------------------------------------------------------------------------
+// 插话纠错（监听中向模型提问：纠正译名 / 确认漏听 / 问词义）
+// ---------------------------------------------------------------------------
+
+function waitForInterjection() {
+  if (!interjectionBusy) return Promise.resolve();
+  return new Promise((resolve) => {
+    interjectionWaiters.push(resolve);
+  });
+}
+
+function releaseInterjection() {
+  interjectionBusy = false;
+  askController = null;
+  const waiters = interjectionWaiters;
+  interjectionWaiters = [];
+  for (const r of waiters) {
+    try {
+      r();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
+function buildInterjectionMessages(question, ctx, guidePrompt) {
+  const c = ctx && typeof ctx === 'object' ? ctx : {};
+  const summary = String(c.summary || '').trim();
+  const pairs = Array.isArray(c.pairs) ? c.pairs : [];
+  const inter = Array.isArray(c.interjections) ? c.interjections : [];
+  const lines = [
+    '你是实时听译助手，用户正在监听一段英文音频（可能是电台调度、讲座或视频），后台一直在持续转写与翻译。',
+    '现在用户在监听过程中插话提问，通常是纠正某个专有名词的译法、确认一句漏听的话，或问一个词在当前语境里的意思。',
+    '请结合上下文简短准确地回答，优先直接给出答案；涉及英文原文时顺带给出修正后的中文译法。只输出回答正文，不要寒暄，不要复述问题。',
+    '',
+    '【本会话背景】',
+    String(guidePrompt || '').trim() || '（无）'
+  ];
+  if (summary) {
+    lines.push('', '【会话摘要】', summary);
+  }
+  if (pairs.length) {
+    lines.push('', '【最近的双语上下文（按时间顺序，仅供理解，不要逐条翻译）】');
+    pairs.forEach((h, i) => {
+      if (!h) return;
+      const en = h.rawEn !== undefined ? h.rawEn : h.raw !== undefined ? h.raw : '';
+      const zh = h.zh !== undefined ? h.zh : h.translation !== undefined ? h.translation : '';
+      lines.push(i + 1 + '. EN: ' + en);
+      if (zh) lines.push('   ZH: ' + zh);
+    });
+  }
+  if (inter.length) {
+    lines.push('', '【更早的插话问答（供参考）】');
+    for (const h of inter) {
+      if (h && h.question) lines.push('用户：' + h.question);
+      if (h && h.answer) lines.push('你：' + h.answer);
+    }
+  }
+  const system = lines.join('\n');
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: String(question || '') }
+  ];
+}
+
+// 插话请求：抢占正在进行的翻译（不打断 ASR），带会话提示词 / 摘要 / 最近双语 / 上次插话问答直接问 DeepSeek，
+// 回答用 radio:interjection 广播给侧栏（由侧栏负责重试、落库与显示）。
+async function runInterjection(msg) {
+  const id = String((msg && msg.id) || 'ask-' + Date.now());
+  const question = String((msg && msg.question) || '').trim().slice(0, 500);
+  const ts = Date.now();
+  let sid = String((msg && msg.sessionId) || '');
+  let answer = '';
+  let error = '';
+  try {
+    if (!question) throw new Error('问题不能为空');
+    const cfg = { ...config };
+    // 抢占：只打断正在进行的翻译请求；转写很快，让它自然结束。
+    if (translationController) {
+      try {
+        translationController.abort('interjection');
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    const key = await resolveDeepseekKey(cfg.deepseekKey);
+    if (!key) {
+      throw new Error('未配置 DeepSeek API Key：请在电台设置中填写，或在主设置里配置 DeepSeek 后自动复用。');
+    }
+    if (!sid) sid = await readActiveSessionId();
+    let ctx = null;
+    if (sid) {
+      try {
+        const rs = typeof globalThis !== 'undefined' ? globalThis.RadioSessions : null;
+        if (rs && typeof rs.getContext === 'function') {
+          ctx = await rs.getContext(sid, { maxPairs: historyCount });
+        }
+      } catch (e) {
+        ctx = null;
+      }
+    }
+    if (!ctx) ctx = {};
+    if (summaryMode === 'off') ctx.summary = '';
+    const messages = buildInterjectionMessages(question, ctx, ctx.guidePrompt);
+    const url = resolveChatEndpoint(cfg);
+    const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
+    const c = new AbortController();
+    askController = c;
+    let maxTokens = 500;
+    let data = await postChat(url, { model, temperature: 0.2, max_tokens: maxTokens, stream: false, messages }, key, c.signal);
+    let m = data && data.choices && data.choices[0] && data.choices[0].message;
+    answer = String((m && m.content) || '').trim();
+    if (!answer) {
+      // 推理模型可能把 500 tokens 花在 reasoning_content 上、content 为空：加额度再试一次。
+      maxTokens = 1500;
+      data = await postChat(url, { model, temperature: 0.2, max_tokens: maxTokens, stream: false, messages }, key, c.signal);
+      m = data && data.choices && data.choices[0] && data.choices[0].message;
+      answer = String((m && m.content) || '').trim();
+    }
+    if (!answer) throw new Error('DeepSeek 返回为空，请稍后重试或换用 deepseek-chat 模型');
+  } catch (err) {
+    if (err && err.name === 'AbortError') error = '插话已取消（监听已停止）';
+    else error = String((err && err.message) || err);
+  }
+  if (error) {
+    broadcast({ type: 'radio:interjection', id, sessionId: sid, question, status: 'error', error, ts });
+  } else {
+    broadcast({ type: 'radio:interjection', id, sessionId: sid, question, status: 'done', answer, ts });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1462,15 @@ async function cleanupCapture(reason) {
     currentController = null;
   }
   processing = false;
+  translationController = null;
+  if (askController) {
+    try {
+      askController.abort();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  releaseInterjection();
 
   if (mediaStreamRef) {
     try {

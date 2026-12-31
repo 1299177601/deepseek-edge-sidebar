@@ -82,6 +82,9 @@ let promptSaveTimer = null;
 let summarizingSessionId = null;
 let pendingForceSummary = null;
 const SUMMARY_EVERY = 20;
+// 插话纠错（监听中向模型提问）
+let askItems = []; // 当前会话的插话问答 [{ id, q, a, status: 'pending'|'done'|'error', error }]
+let askPending = null; // 正在等回答的那条插话
 
 // ---------------------------------------------------------------------------
 // 工具函数
@@ -131,6 +134,30 @@ function sendBg(msg) {
       finish(undefined);
     }
     setTimeout(() => finish(undefined), 1500);
+  });
+}
+
+// 发插话给 offscreen（接收方即刻回执 {ok} 或 {ok:false,error}，回答稍后通过 radio:interjection 广播）
+function sendAsk(msg) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) {
+          finish({ ok: false, error: '插话通道未响应：' + chrome.runtime.lastError.message });
+          return;
+        }
+        finish(res || { ok: false, error: '插话通道未响应' });
+      });
+    } catch (e) {
+      finish({ ok: false, error: String((e && e.message) || e) });
+    }
+    setTimeout(() => finish({ ok: false, error: '插话发送超时' }), 3000);
   });
 }
 
@@ -358,6 +385,15 @@ function applyState(next) {
   if (status !== 'capturing') {
     applyLevel({ active: false });
   }
+  const askInput = $('askInput');
+  if (askInput) {
+    askInput.disabled = status !== 'capturing';
+    askInput.placeholder = status === 'capturing'
+      ? '监听中可插话纠错，例如：刚才那个名字应该怎么译？'
+      : '开始监听后可插话提问（纠错 / 确认）';
+  }
+  const askForm = $('askForm');
+  if (askForm) askForm.classList.toggle('disabled', status !== 'capturing');
 
   if (status === 'error') {
     if (state.error) showNotice('error', state.error);
@@ -581,6 +617,7 @@ async function loadSession(id) {
   $('summaryState').textContent = s.summary ? '已生成' : '暂无';
   $('summaryState').classList.toggle('on', !!s.summary);
   await renderSessionMessages(activeSessionId);
+  await loadAskHistory(activeSessionId);
 }
 
 async function initSessions() {
@@ -733,6 +770,123 @@ async function handleSubtitleMessage(item) {
   if (sid && sid !== activeSessionId) return;
   upsertSubtitleItem(item);
   if (item.status === 'done' && sid) maybeSummarize(sid, false);
+}
+
+// ---------------------------------------------------------------------------
+// 插话纠错：监听中向模型提问（纠错译名 / 确认漏听），回答以气泡显示，并写进当前会话
+// ---------------------------------------------------------------------------
+
+function renderAskBubbles() {
+  const box = $('askHistory');
+  if (!box) return;
+  box.textContent = '';
+  const list = askItems.slice(-4);
+  for (const it of list) {
+    const pair = document.createElement('div');
+    pair.className = 'ask-pair';
+    const q = document.createElement('div');
+    q.className = 'ask-bubble ask-q';
+    q.textContent = it.q;
+    const a = document.createElement('div');
+    a.className = 'ask-bubble ' + (it.status === 'error' ? 'ask-a ask-err' : 'ask-a');
+    a.textContent = it.status === 'pending' ? '思考中…' : it.status === 'error' ? (it.error || '插话失败') : (it.a || '');
+    pair.appendChild(q);
+    pair.appendChild(a);
+    box.appendChild(pair);
+  }
+  box.hidden = list.length === 0;
+}
+
+async function loadAskHistory(sid) {
+  askItems = [];
+  askPending = null;
+  const rs = radioSessions();
+  if (rs && sid) {
+    try {
+      const msgs = await rs.listMessages(sid);
+      let last = null;
+      for (const m of msgs) {
+        if (!m) continue;
+        if (m.role === 'interjection') {
+          last = { id: m.id || '', q: m.content || m.text || '', a: '', status: 'done', error: '' };
+          askItems.push(last);
+        } else if (m.role === 'assistant' && last) {
+          last.a = m.content || m.text || '';
+          last = null;
+        }
+      }
+    } catch (e) {
+      askItems = [];
+    }
+  }
+  renderAskBubbles();
+}
+
+function handleInterjectionMessage(msg) {
+  const id = String(msg.id || '');
+  const sid = msg.sessionId || activeSessionId || '';
+  const item = askItems.find((x) => x.id === id) || (askPending && askPending.id === id ? askPending : null);
+  (async () => {
+    const rs = radioSessions();
+    if (msg.status === 'done' && msg.answer && rs && sid) {
+      try {
+        const ts = msg.ts || Date.now();
+        await rs.upsertMessage(sid, { id: id + '-q', role: 'interjection', content: msg.question || (item && item.q) || '', ts });
+        await rs.upsertMessage(sid, { id: id + '-a', role: 'assistant', content: msg.answer, ts: ts + 1 });
+      } catch (e) {
+        /* 会话被删除等情况忽略 */
+      }
+    }
+    if (item) {
+      if (msg.status === 'done') {
+        item.a = msg.answer || '';
+        item.status = 'done';
+        item.error = '';
+      } else {
+        item.status = 'error';
+        item.error = msg.error || '插话失败';
+      }
+      if (askPending && askPending.id === id) askPending = null;
+      if (sid === activeSessionId) renderAskBubbles();
+    } else if (sid === activeSessionId && msg.status === 'error') {
+      showNotice('error', msg.error || '插话失败');
+    }
+  })();
+}
+
+async function submitAsk() {
+  const input = $('askInput');
+  if (!input) return;
+  if (state.status !== 'capturing') {
+    showNotice('info', '开始监听后才能插话纠错');
+    return;
+  }
+  const q = String(input.value || '').trim().slice(0, 500);
+  if (!q) return;
+  if (askPending) {
+    showNotice('info', '上一条插话还在回答中，请稍候…');
+    return;
+  }
+  if (!activeSessionId) {
+    try {
+      await createNewSession();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  const id = 'ask-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+  const item = { id, q, a: '', status: 'pending', error: '' };
+  askPending = item;
+  askItems.push(item);
+  renderAskBubbles();
+  input.value = '';
+  const res = await sendAsk({ type: 'radio:ask', id, question: q, sessionId: activeSessionId });
+  if (!res || !res.ok) {
+    item.status = 'error';
+    item.error = (res && res.error) || '插话发送失败（请确认正在监听）';
+    if (askPending === item) askPending = null;
+    renderAskBubbles();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1248,8 @@ function bindEvents() {
       const rs = radioSessions();
       if (rs && activeSessionId) {
         await rs.clearMessages(activeSessionId);
+        askItems = [];
+        renderAskBubbles();
         $('sessionSummary').value = '';
         $('summaryState').textContent = '暂无';
         $('summaryState').classList.remove('on');
@@ -1146,6 +1302,18 @@ function bindEvents() {
   $('sessionPrompt').addEventListener('blur', () => {
     clearTimeout(promptSaveTimer);
     savePromptDebounced();
+  });
+
+  // 插话纠错
+  $('askForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    submitAsk();
+  });
+  $('askInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      submitAsk();
+    }
   });
 
   const settingInputs = [
@@ -1266,6 +1434,8 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   } else if (msg.type === 'radio:notice') {
     if (msg.level === 'clear') showNotice('info', '');
     else showNotice(msg.level || 'info', msg.text || '');
+  } else if (msg.type === 'radio:interjection') {
+    handleInterjectionMessage(msg);
   }
 });
 
@@ -1296,6 +1466,7 @@ async function init() {
 
   fillSettings();
   renderTerms();
+  renderAskBubbles();
   bindEvents();
 
   try {

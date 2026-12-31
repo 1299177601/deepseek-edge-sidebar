@@ -309,6 +309,20 @@
             </div>
           </div>
         </section>
+
+        <section class="panel ask-panel" aria-label="插话纠错">
+          <div class="ask-head">
+            <span class="ask-title">插话纠错</span>
+            <span class="ask-sub">监听中可问，例如：这个人名怎么译？</span>
+          </div>
+          <div class="ask-history" id="askHistory" hidden></div>
+          <form class="ask-form" id="askForm" autocomplete="off">
+            <input class="ask-input" id="askInput" type="text" maxlength="500" placeholder="开始监听后可插话提问（纠错 / 确认）" aria-label="插话问题" />
+            <button class="ask-send" id="askBtn" type="submit" title="发送插话（Enter）" aria-label="发送插话">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+            </button>
+          </form>
+        </section>
       </main>
 
       <button id="jumpBtn" class="jump-btn" type="button" hidden>↓ 回到最新</button>
