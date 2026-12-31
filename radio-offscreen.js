@@ -35,8 +35,8 @@ const MAX_SUBTITLES = 120;
 const MAX_QUEUE = 8;
 const CHUNK_MS = 250; // MediaRecorder timeslice：每 250ms 产出一个 webm cluster
 const PREBUFFER_CHUNKS = 2; // 预卷 500ms，避免吃掉句首
-const FIXED_OVERLAP_CHUNKS = 4; // 视频模式相邻段重叠 4 × 250ms = 1s，防止窗口边界把词切掉
-const MAX_OVERLAP_WORDS = 12; // 文本去重时最多比对的词数（约 1s 语音远到不了 12 词，留余量）
+const FIXED_OVERLAP_CHUNKS = 8; // 视频模式相邻段重叠 8 × 250ms = 2s，窗口边界切词时多兜一点
+const MAX_OVERLAP_WORDS = 20; // 文本去重时上一段参与比对的尾部词数
 const HALLUCINATION_EXACT = new Set([
   'thank you',
   'thank you very much',
@@ -676,21 +676,28 @@ async function runQueue() {
 // ASR 转写
 // ---------------------------------------------------------------------------
 
-// 视频模式：相邻两段之间有一段重叠音频，转写文本在衔接处会重复。
-// 比较上一段结尾与当前段开头的词（忽略大小写与标点），删掉当前段开头重复的词。
-// 只认至少 2 个词的重合，避免把恰好相同的单个词（如重复的 "copy"）误删。
+// 视频模式：相邻两段之间有一段重叠音频，转写文本在衔接处会重复或错位。
+// 1) 先试完全对齐：上一段结尾 k 个词 == 当前段开头 k 个词；
+// 2) 不行再在上一段尾部窗口与当前段头部窗口里找最长公共连续词片段（忽略大小写与标点），
+//    处理「下一段开头多出/改写了几个词」的错位情况（如 She slapped ... 对 my assistant slapped ...、
+//    detectives and li- 对 detectives and London），删到该公共片段结束为止。
+// 贴边（贴上一段结尾或贴当前段开头）的重合 ≥2 词才认；两端都不贴时必须 ≥5 词，避免误删常见短语。
 // 若整段都是重复内容，返回 ''（调用方会把空文本当无效段跳过）。
 function stripOverlap(previous, current) {
   const prevTokens = String(previous || '').trim().split(/\s+/).filter(Boolean);
   const curTokens = String(current || '').trim().split(/\s+/).filter(Boolean);
   if (!prevTokens.length || !curTokens.length) return String(current || '').trim();
   const norm = (w) => String(w).toLowerCase().replace(/[^a-z0-9']/g, '');
+  const prevNorm = prevTokens.map(norm);
+  const curNorm = curTokens.map(norm);
+
+  // 1) 完全对齐
   const maxK = Math.min(MAX_OVERLAP_WORDS, prevTokens.length, curTokens.length);
   for (let k = maxK; k >= 2; k -= 1) {
     let ok = true;
     for (let i = 0; i < k; i += 1) {
-      const a = norm(prevTokens[prevTokens.length - k + i]);
-      const b = norm(curTokens[i]);
+      const a = prevNorm[prevTokens.length - k + i];
+      const b = curNorm[i];
       if (!a || a !== b) {
         ok = false;
         break;
@@ -698,7 +705,50 @@ function stripOverlap(previous, current) {
     }
     if (ok) return curTokens.slice(k).join(' ').trim();
   }
-  return String(current || '').trim();
+
+  // 2) 错位对齐：最长公共连续词片段
+  const tailStart = Math.max(0, prevTokens.length - MAX_OVERLAP_WORDS);
+  const headLen = Math.min(curTokens.length, MAX_OVERLAP_WORDS + 8);
+  let bestLen = 0;
+  let bestPrevEnd = 0;
+  let bestCurStart = 0;
+  let bestCurEnd = 0;
+  for (let pi = tailStart; pi < prevTokens.length; pi += 1) {
+    if (!prevNorm[pi]) continue;
+    for (let ci = 0; ci < headLen; ci += 1) {
+      if (!curNorm[ci] || curNorm[ci] !== prevNorm[pi]) continue;
+      let len = 1;
+      while (
+        pi + len < prevTokens.length &&
+        ci + len < headLen &&
+        prevNorm[pi + len] &&
+        prevNorm[pi + len] === curNorm[ci + len]
+      ) {
+        len += 1;
+      }
+      if (len > bestLen) {
+        bestLen = len;
+        bestPrevEnd = pi + len;
+        bestCurStart = ci;
+        bestCurEnd = ci + len;
+      }
+    }
+  }
+  if (bestLen < 2) return String(current || '').trim();
+  const atPrevEnd = bestPrevEnd >= prevTokens.length;
+  const atCurStart = bestCurStart === 0;
+  // 防误删：真实的重叠片段至少贴一端（≥2 词即可）；两端都不贴时必须 ≥5 词，
+  // 否则 "thank you for" 这类恰好相同的常见短语会被当成重复删掉。
+  if (!atPrevEnd && !atCurStart && bestLen < 5) return String(current || '').trim();
+  return curTokens.slice(bestCurEnd).join(' ').trim();
+}
+
+// 视频窗口在词中间被截断时，Whisper 有时会吐出 "li-" 这样的残词。
+// 只清掉结尾是「字母词 + 连字符/破折号」的尾巴；10-4、well-known 这类正常词不受影响。
+function trimDanglingTail(text) {
+  const cleaned = cleanTranscript(text);
+  if (!/[-–—]$/.test(cleaned)) return cleaned;
+  return cleaned.replace(/(^|\s)[A-Za-z][A-Za-z'’]*[-–—]+$/, '').trim();
 }
 
 function cleanTranscript(text) {
@@ -1051,11 +1101,14 @@ async function processSegment(job, session) {
   raw = cleanTranscript(raw);
   if (isFixed) {
     const previous = prevTranscriptTail;
-    // 先更新：下一段拿本段原始转写做去重 / 当 prompt。
-    prevTranscriptTail = raw && !shouldIgnoreTranscript(raw) ? raw : '';
-    if (job.overlap && previous && prevTranscriptTail) {
+    // 先更新：下一段拿本段原始转写（去掉结尾残词）做去重 / 当 prompt。
+    const rawForTail = raw && !shouldIgnoreTranscript(raw) ? trimDanglingTail(raw) : '';
+    prevTranscriptTail = rawForTail;
+    if (job.overlap && previous && rawForTail) {
       raw = cleanTranscript(stripOverlap(previous, raw));
     }
+    // 本段处于窗口边界，结尾可能同样留下半截词。
+    raw = trimDanglingTail(raw);
   } else {
     prevTranscriptTail = '';
   }

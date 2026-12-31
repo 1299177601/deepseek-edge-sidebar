@@ -228,8 +228,28 @@ check('stripOverlap: fully duplicated segment becomes empty', () => {
   const r = runInOff(`stripOverlap('unit seven respond to a suspicious vehicle', 'a suspicious vehicle')`);
   assert.equal(r, '');
 });
+check('stripOverlap: misaligned overlap with a cut word (detectives and li- / detectives and London)', () => {
+  const r = runInOff(`stripOverlap("It's the golden age of detectives, and li-", 'detectives and London is crawling with competitors.')`);
+  assert.equal(r, 'London is crawling with competitors.');
+});
+check('stripOverlap: misaligned overlap with a rewritten head (my assistant / She)', () => {
+  const r = runInOff(`stripOverlap('So my assistant slapped on a pair of bunny ears.', 'She slapped on a pair of bunny ears to hand out flyers, picked a few fights.')`);
+  assert.equal(r, 'to hand out flyers, picked a few fights.');
+});
+check('stripOverlap: shared two-word phrase in the middle is kept', () => {
+  const r = runInOff(`stripOverlap('Ladies and gentlemen, thank you for watching this long broadcast.', 'Next up, thank you for your patience.')`);
+  assert.equal(r, 'Next up, thank you for your patience.');
+});
+check('trimDanglingTail: drops a half-word cut at the window edge', () => {
+  const r = runInOff(`trimDanglingTail("It's the golden age of detectives and li-")`);
+  assert.equal(r, "It's the golden age of detectives and");
+});
+check('trimDanglingTail: keeps real hyphenated words and radio codes', () => {
+  assert.equal(runInOff(`trimDanglingTail('Respond code 10-4, it is well-known')`), 'Respond code 10-4, it is well-known');
+  assert.equal(runInOff(`trimDanglingTail('We will respond to the ca-')`), 'We will respond to the');
+});
 
-await checkAsync('fixed mode: adjacent segments carry 1s overlap and header appears once', async () => {
+await checkAsync('fixed mode: adjacent segments carry 2s overlap and header appears once', async () => {
   const outStr = await runInOff(`(async () => {
     performance.now = () => __t;
     runQueue = async () => {};
@@ -247,11 +267,11 @@ await checkAsync('fixed mode: adjacent segments carry 1s overlap and header appe
     const mk = (ch) => new Blob([ch.repeat(1200)]);
     __t = 1000; vadTick(42);
     __t = 1100; vadTick(42);
-    currentChunks = ['a','b','c','d','e','f'].map(mk);
+    currentChunks = ['a','b','c','d','e','f','g','h','i','j'].map(mk);
     __t = 11100; vadTick(42);
     const job1 = queue[0];
     const t1 = job1 ? await job1.blob.text() : '';
-    __t = 11200; currentChunks = ['g','h','i'].map(mk); vadTick(42);
+    __t = 11200; currentChunks = ['k','l','m'].map(mk); vadTick(42);
     __t = 11300; vadTick(42);
     __t = 21100; vadTick(42);
     const job2 = queue[1];
@@ -264,19 +284,19 @@ await checkAsync('fixed mode: adjacent segments carry 1s overlap and header appe
   const out = JSON.parse(outStr);
   assert.equal(out.f1, true);
   assert.equal(out.o1, false);
-  assert.equal(out.t1.length, 1200 * 7);
+  assert.equal(out.t1.length, 1200 * 11);
   assert.equal(out.t1.slice(0, 1200), 'H'.repeat(1200));
   assert.equal(out.t1.slice(1200, 2400), 'a'.repeat(1200));
-  assert.equal(out.t1.slice(7200), 'f'.repeat(1200));
+  assert.equal(out.t1.slice(12000), 'j'.repeat(1200));
   assert.equal(out.f2, true);
   assert.equal(out.o2, true);
-  assert.equal(out.t2.length, 1200 * 8);
-  // 第二段 = header + 第一段尾部 4 块（c d e f）+ 第二段自己的 3 块（g h i）
+  assert.equal(out.t2.length, 1200 * 12);
+  // 第二段 = header + 第一段尾部 8 块（c..j）+ 第二段自己的 3 块（k l m）
   assert.equal(out.t2.slice(0, 1200), 'H'.repeat(1200));
   assert.equal(out.t2.slice(1200, 2400), 'c'.repeat(1200));
-  assert.equal(out.t2.slice(4800, 6000), 'f'.repeat(1200));
-  assert.equal(out.t2.slice(6000, 7200), 'g'.repeat(1200));
-  assert.equal(out.t2.slice(8400, 9600), 'i'.repeat(1200));
+  assert.equal(out.t2.slice(1200 * 8, 1200 * 9), 'j'.repeat(1200));
+  assert.equal(out.t2.slice(1200 * 9, 1200 * 10), 'k'.repeat(1200));
+  assert.equal(out.t2.slice(1200 * 11, 1200 * 12), 'm'.repeat(1200));
 });
 
 await checkAsync('fixed mode: processSegment strips overlap text and passes previous tail as Whisper prompt', async () => {
@@ -312,6 +332,36 @@ await checkAsync('fixed mode: processSegment strips overlap text and passes prev
   assert.equal(o.raws[1], 'is blocking the road code 2');
   assert.equal(o.zh[1], 'ZH:is blocking the road code 2');
   assert.equal(o.prev, 'suspicious vehicle at Fifth and Main is blocking the road code 2');
+});
+
+await checkAsync('fixed mode: processSegment trims dangling tails and removes misaligned overlap', async () => {
+  const out = await runInOff(`(async () => {
+    __asr = [
+      "It's the golden age of detectives and li-",
+      'detectives and London is crawling with competitors.'
+    ];
+    transcribe = async () => __asr.shift();
+    translateText = async (raw) => ({ translation: 'ZH:' + raw, notes: '' });
+    prevTranscriptTail = '';
+    subtitles = [];
+    history = [];
+    activeSession = 42;
+    await processSegment({ blob: new Blob(['x']), ts: 1, fixed: true, overlap: false }, activeSession);
+    await processSegment({ blob: new Blob(['y']), ts: 2, fixed: true, overlap: true }, activeSession);
+    const out = {
+      raws: subtitles.map((s) => s.raw),
+      zh: subtitles.map((s) => s.translated),
+      prev: prevTranscriptTail
+    };
+    transcribe = null;
+    return JSON.stringify(out);
+  })()`);
+  const o = JSON.parse(out);
+  assert.equal(o.raws.length, 2);
+  assert.equal(o.raws[0], "It's the golden age of detectives and");
+  assert.equal(o.raws[1], 'London is crawling with competitors.');
+  assert.equal(o.zh[1], 'ZH:London is crawling with competitors.');
+  assert.equal(o.prev, 'detectives and London is crawling with competitors.');
 });
 
 // ---------------------------------------------------------------------------
