@@ -10,6 +10,7 @@ const LEGACY_DEFAULT_ASR_URL = 'http://127.0.0.1:8000/v1/audio/transcriptions';
 const DEFAULTS = {
   asrUrl: DEFAULT_ASR_URL,
   asrModel: 'small',
+  sourceLang: 'en',
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
   deepseekModel: 'deepseek-chat',
@@ -33,6 +34,7 @@ const $ = (id) => (root && root.getElementById(id)) || document.getElementById(i
 const STORAGE_KEYS = {
   radioAsrUrl: 'asrUrl',
   radioAsrModel: 'asrModel',
+  radioSourceLang: 'sourceLang',
   radioDeepseekUrl: 'deepseekUrl',
   radioDeepseekKey: 'deepseekKey',
   radioDeepseekModel: 'deepseekModel',
@@ -44,6 +46,33 @@ const STORAGE_KEYS = {
   radioFixedSegmentMs: 'fixedSegmentMs'
 };
 
+// 源语言选项（与 offscreen 中的 SOURCE_LANGUAGES / 设置里的下拉框一致）
+const SOURCE_LANG_CODES = [
+  'auto',
+  'en',
+  'zh',
+  'ja',
+  'ko',
+  'fr',
+  'de',
+  'es',
+  'pt',
+  'it',
+  'ru',
+  'ar',
+  'hi',
+  'th',
+  'vi',
+  'id',
+  'tr',
+  'nl',
+  'pl'
+];
+function normalizeSourceLang(v) {
+  const s = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+  return SOURCE_LANG_CODES.includes(s) ? s : 'en';
+}
+
 function pickConfigFromStorage(data) {
   const out = { ...DEFAULTS };
   if (data && typeof data === 'object') {
@@ -52,6 +81,7 @@ function pickConfigFromStorage(data) {
     }
   }
   if (String(out.asrUrl || '').trim() === LEGACY_DEFAULT_ASR_URL) out.asrUrl = DEFAULTS.asrUrl;
+  out.sourceLang = normalizeSourceLang(out.sourceLang);
   return out;
 }
 
@@ -242,6 +272,7 @@ function setSegmentMode(mode) {
 function fillSettings() {
   $('setAsrUrl').value = cfg.asrUrl || '';
   $('setAsrModel').value = cfg.asrModel || '';
+  if ($('setSourceLang')) $('setSourceLang').value = normalizeSourceLang(cfg.sourceLang);
   $('setDeepseekUrl').value = cfg.deepseekUrl || '';
   $('setDeepseekKey').value = cfg.deepseekKey || '';
   $('setDeepseekModel').value = cfg.deepseekModel || '';
@@ -257,6 +288,8 @@ function fillSettings() {
 function syncFormToConfig() {
   cfg.asrUrl = $('setAsrUrl').value.trim();
   cfg.asrModel = $('setAsrModel').value.trim();
+  cfg.sourceLang = normalizeSourceLang($('setSourceLang') ? $('setSourceLang').value : cfg.sourceLang);
+  if ($('setSourceLang')) $('setSourceLang').value = cfg.sourceLang;
   cfg.deepseekUrl = $('setDeepseekUrl').value.trim();
   cfg.deepseekKey = $('setDeepseekKey').value.trim();
   cfg.deepseekModel = $('setDeepseekModel').value.trim();
@@ -518,7 +551,7 @@ async function startListening() {
     }
 
     if (!(await canTranslate())) {
-      showNotice('info', '尚未配置 DeepSeek API Key：字幕只会显示英文原文，翻译会失败。请在电台设置中填写（也可在主设置里配置 DeepSeek，自动复用）。');
+      showNotice('info', '尚未配置 DeepSeek API Key：字幕只会显示原文，翻译会失败。请在电台设置中填写（也可在主设置里配置 DeepSeek，自动复用）。');
     } else {
       showNotice('info', '');
     }
@@ -1356,6 +1389,7 @@ function bindEvents() {
   const settingInputs = [
     'setAsrUrl',
     'setAsrModel',
+    'setSourceLang',
     'setDeepseekUrl',
     'setDeepseekKey',
     'setDeepseekModel',
@@ -1523,6 +1557,7 @@ async function init() {
       ? clamp(Math.round(Number(cfg.historyCount)), 0, 12)
       : DEFAULTS.historyCount;
     cfg.summaryMode = cfg.summaryMode === 'off' ? 'off' : 'auto';
+    cfg.sourceLang = normalizeSourceLang(cfg.sourceLang);
     cfg.segmentMode = cfg.segmentMode === 'fixed' ? 'fixed' : 'vad';
     cfg.fixedSegmentMs = Number.isFinite(Number(cfg.fixedSegmentMs))
       ? clamp(Number(cfg.fixedSegmentMs), 3000, 60000)

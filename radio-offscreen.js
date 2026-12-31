@@ -17,9 +17,43 @@ const DEFAULT_ASR_URL = 'http://127.0.0.1:8010/v1/audio/transcriptions';
 // 浏览器请求偶发被 civ_mcp 接走返回 404；读到旧默认地址时自动迁到 8010。
 const LEGACY_DEFAULT_ASR_URL = 'http://127.0.0.1:8000/v1/audio/transcriptions';
 
+// 源语言（Whisper 识别语言）：'auto' = 不发送 language，由 Whisper 自动检测；默认英语。
+// 英语走「美国警用无线电术语解读」提示词，其他语言走通用「翻译为中文」提示词。
+const SOURCE_LANGUAGES = {
+  en: '英语',
+  zh: '中文',
+  ja: '日语',
+  ko: '韩语',
+  fr: '法语',
+  de: '德语',
+  es: '西班牙语',
+  pt: '葡萄牙语',
+  it: '意大利语',
+  ru: '俄语',
+  ar: '阿拉伯语',
+  hi: '印地语',
+  th: '泰语',
+  vi: '越南语',
+  id: '印尼语',
+  tr: '土耳其语',
+  nl: '荷兰语',
+  pl: '波兰语',
+  auto: '自动检测'
+};
+
+function normalizeSourceLang(v) {
+  const s = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(SOURCE_LANGUAGES, s) ? s : 'en';
+}
+
+function sourceLangName(code) {
+  return SOURCE_LANGUAGES[normalizeSourceLang(code)] || '英语';
+}
+
 const DEFAULT_CONFIG = {
   asrUrl: DEFAULT_ASR_URL,
   asrModel: 'small',
+  sourceLang: 'en',
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
   deepseekModel: 'deepseek-chat',
@@ -60,7 +94,16 @@ const HALLUCINATION_EXACT = new Set([
   'crosstalk',
   'inaudible',
   'no speech',
-  'the end'
+  'the end',
+  // 多语言模式下常见的字幕片尾幻觉
+  '谢谢观看',
+  '感谢观看',
+  '感谢收看',
+  '谢谢收看',
+  '请订阅',
+  '点赞订阅',
+  'ご視聴ありがとうございました',
+  'チャンネル登録お願いします'
 ]);
 
 let config = { ...DEFAULT_CONFIG };
@@ -151,6 +194,7 @@ function enqueueControl(task) {
 const STORAGE_KEYS = {
   radioAsrUrl: 'asrUrl',
   radioAsrModel: 'asrModel',
+  radioSourceLang: 'sourceLang',
   radioDeepseekUrl: 'deepseekUrl',
   radioDeepseekKey: 'deepseekKey',
   radioDeepseekModel: 'deepseekModel',
@@ -175,6 +219,7 @@ function pickConfigFromStorage(data) {
     }
   }
   out.asrUrl = normalizeAsrUrl(out.asrUrl);
+  out.sourceLang = normalizeSourceLang(out.sourceLang);
   return out;
 }
 
@@ -188,6 +233,7 @@ function pickRuntimeOverride(override) {
     if (override[ck] !== undefined) out[ck] = override[ck];
   }
   if (out.asrUrl !== undefined) out.asrUrl = normalizeAsrUrl(out.asrUrl);
+  if (out.sourceLang !== undefined) out.sourceLang = normalizeSourceLang(out.sourceLang);
   return out;
 }
 
@@ -748,11 +794,51 @@ async function runQueue() {
 //    detectives and li- 对 detectives and London），删到该公共片段结束为止。
 // 贴边（贴上一段结尾或贴当前段开头）的重合 ≥2 词才认；两端都不贴时必须 ≥5 词，避免误删常见短语。
 // 若整段都是重复内容，返回 ''（调用方会把空文本当无效段跳过）。
+// 无空格语言（中文 / 日文等）：按字符比对「上一段结尾 = 当前段开头」，重合 ≥4 个字才删。
+function stripCharOverlap(previous, current) {
+  const prevRaw = String(previous || '').trim();
+  const curRaw = String(current || '').trim();
+  if (!prevRaw || !curRaw) return curRaw;
+  const normChar = (ch) => ch.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+  const prevChars = [];
+  for (const ch of prevRaw) {
+    const n = normChar(ch);
+    if (n) prevChars.push(n);
+  }
+  const curChars = [];
+  let pos = 0;
+  for (const ch of curRaw) {
+    const next = pos + ch.length;
+    const n = normChar(ch);
+    if (n) curChars.push({ n, end: next });
+    pos = next;
+  }
+  const maxK = Math.min(MAX_OVERLAP_WORDS * 2, prevChars.length, curChars.length);
+  for (let k = maxK; k >= 4; k -= 1) {
+    let ok = true;
+    for (let j = 0; j < k; j += 1) {
+      if (prevChars[prevChars.length - k + j] !== curChars[j].n) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const rest = curRaw.slice(curChars[k - 1].end);
+      return rest.replace(/^[\s,.;:!?、。，；：！？]+/, '').trim();
+    }
+  }
+  return curRaw;
+}
+
 function stripOverlap(previous, current) {
-  const prevTokens = String(previous || '').trim().split(/\s+/).filter(Boolean);
-  const curTokens = String(current || '').trim().split(/\s+/).filter(Boolean);
-  if (!prevTokens.length || !curTokens.length) return String(current || '').trim();
-  const norm = (w) => String(w).toLowerCase().replace(/[^a-z0-9']/g, '');
+  const rawPrev = String(previous || '').trim();
+  const rawCur = String(current || '').trim();
+  const prevTokens = rawPrev.split(/\s+/).filter(Boolean);
+  const curTokens = rawCur.split(/\s+/).filter(Boolean);
+  if (!prevTokens.length || !curTokens.length) return rawCur;
+  // 无空格语言（中文 / 日文等）或只有一个词时，走字符级重合处理
+  if (prevTokens.length < 2 || curTokens.length < 2) return stripCharOverlap(rawPrev, rawCur);
+  const norm = (w) => String(w).toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
   const prevNorm = prevTokens.map(norm);
   const curNorm = curTokens.map(norm);
 
@@ -799,12 +885,12 @@ function stripOverlap(previous, current) {
       }
     }
   }
-  if (bestLen < 2) return String(current || '').trim();
+  if (bestLen < 2) return rawCur;
   const atPrevEnd = bestPrevEnd >= prevTokens.length;
   const atCurStart = bestCurStart === 0;
   // 防误删：真实的重叠片段至少贴一端（≥2 词即可）；两端都不贴时必须 ≥5 词，
   // 否则 "thank you for" 这类恰好相同的常见短语会被当成重复删掉。
-  if (!atPrevEnd && !atCurStart && bestLen < 5) return String(current || '').trim();
+  if (!atPrevEnd && !atCurStart && bestLen < 5) return rawCur;
   return curTokens.slice(bestCurEnd).join(' ').trim();
 }
 
@@ -825,7 +911,8 @@ function cleanTranscript(text) {
 function shouldIgnoreTranscript(text) {
   const cleaned = cleanTranscript(text);
   if (cleaned.length < 2) return true;
-  if (!/[A-Za-z]/.test(cleaned)) return true;
+  // 任意文字的字母都可以（多语言模式）：只要不是纯标点 / 纯符号 / 纯数字（数字由下面的幻觉表处理）
+  if (!/\p{L}/u.test(cleaned)) return true;
   // 整句只是 [MUSIC] / (applause) / ♪ ... ♪ 这类非语音标记；
   // 注意不能用“任意括号短句”一刀切，否则 (shots fired) 这种关键信息会被丢掉。
   const bracket = cleaned.match(/^[\[\(（【♪]+([^\]\)）】♪]*)[\]\)）】♪]+$/);
@@ -859,7 +946,8 @@ async function transcribe(blob, cfg, signal, prompt) {
   form.append('file', blob, 'segment.webm');
   const modelName = String(cfg.asrModel || '').trim();
   if (modelName) form.append('model', modelName);
-  form.append('language', 'en');
+  const srcLang = normalizeSourceLang(cfg.sourceLang);
+  if (srcLang !== 'auto') form.append('language', srcLang);
   form.append('response_format', 'json');
   form.append('temperature', '0');
   // 视频模式把上一段尾部文本当 prompt（OpenAI 兼容的可选字段），帮助 Whisper 衔接被切开的句子。
@@ -916,29 +1004,61 @@ function formatTermsForPrompt() {
   return parts.join('\n\n');
 }
 
-function buildSystemPrompt(guidePrompt) {
-  const lines = [
-    '你是一名美国警用无线电实时字幕的翻译与术语解读助手。输入是语音识别（ASR）得到的英文转写，可能来自警用无线电调度，也可能来自视频里的对话或旁白；可能带有噪声、口音、缩写和识别错误。',
-    '请遵守：',
-    '1. 结合提供的最近上下文纠正明显的识别错误与同音词（如 "ten four"→10-4、"code three"→Code 3、"BOLO"），但不得编造原文没有的信息；无法确定时按字面翻译。',
-    '2. 把英文翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 呼号 / 车牌 / 门牌号等关键信息。数字代码保留原样并在必要处补充中文含义，例如 "10-20"、"Code 3"、"BOLO"。',
-    '3. 对美国警用无线电术语做解读：10-codes、Code 1/2/3（以及 Code 4 等）、BOLO、APB、ATL、MVA、DUI、RP、RO 等常见缩写。它们的含义因州、县和部门而异，请结合上下文选择最可能的含义；如果不确定，在 notes 中简短注明“该代码因部门而异”之类的提示。',
-    '4. 电影 / 视频里的口语、俚语、比喻要意译成自然的中文口语，不要生硬直译（例如把 Bunny-ear marketing 这类说法按语境翻顺）。',
-    '5. 当前英文可能是被切开的半句：如果它明显接着上一句（与上下文里的英文局部重叠或紧接其后），请承接上文把中文说完整；与上文重复的英文部分不要重复翻译，只译新增部分。若整句大部分已在上文译过，translation 开头可加「…」表示接上句。',
-    '6. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。'
-  ];
+function buildSystemPrompt(guidePrompt, sourceLang) {
+  const lang = normalizeSourceLang(sourceLang);
+  let lines;
+  if (lang === 'en') {
+    lines = [
+      '你是一名美国警用无线电实时字幕的翻译与术语解读助手。输入是语音识别（ASR）得到的英文转写，可能来自警用无线电调度，也可能来自视频里的对话或旁白；可能带有噪声、口音、缩写和识别错误。',
+      '请遵守：',
+      '1. 结合提供的最近上下文纠正明显的识别错误与同音词（如 "ten four"→10-4、"code three"→Code 3、"BOLO"），但不得编造原文没有的信息；无法确定时按字面翻译。',
+      '2. 把英文翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 呼号 / 车牌 / 门牌号等关键信息。数字代码保留原样并在必要处补充中文含义，例如 "10-20"、"Code 3"、"BOLO"。',
+      '3. 对美国警用无线电术语做解读：10-codes、Code 1/2/3（以及 Code 4 等）、BOLO、APB、ATL、MVA、DUI、RP、RO 等常见缩写。它们的含义因州、县和部门而异，请结合上下文选择最可能的含义；如果不确定，在 notes 中简短注明“该代码因部门而异”之类的提示。',
+      '4. 电影 / 视频里的口语、俚语、比喻要意译成自然的中文口语，不要生硬直译（例如把 Bunny-ear marketing 这类说法按语境翻顺）。',
+      '5. 当前英文可能是被切开的半句：如果它明显接着上一句（与上下文里的英文局部重叠或紧接其后），请承接上文把中文说完整；与上文重复的英文部分不要重复翻译，只译新增部分。若整句大部分已在上文译过，translation 开头可加「…」表示接上句。',
+      '6. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。'
+    ];
+  } else if (lang === 'auto') {
+    lines = [
+      '你是一名实时字幕翻译助手。输入是语音识别（ASR）得到的转写，源语言由 Whisper 自动检测，可能是英语，也可能是其他语言；内容可能来自警用无线电调度，也可能来自视频里的对话、旁白、讲座或播客，可能带有噪声、口音、缩写和识别错误。',
+      '请遵守：',
+      '1. 先判断源语言：如果是中文，就把口语整理为通顺自然的简体中文（不做外语翻译）；如果是其他语言，翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 地名 / 数字 / 专名等关键信息。',
+      '2. 结合上下文纠正明显的识别错误与同音词，但不得编造原文没有的信息；无法确定时按字面翻译。',
+      '3. 如果内容是美国警用无线电（出现 10-codes、Code 1/2/3、BOLO、Code 4 等），按通常含义理解，在 notes 中简短注明术语含义或“该代码因部门而异”；非警用内容不要硬套术语。',
+      '4. 电影 / 视频里的口语、俚语、比喻要意译成自然的中文口语，不要生硬直译。',
+      '5. 当前原文可能是被切开的半句：如果它明显接着上一句（与上下文里的原文局部重叠或紧接其后），请承接上文把中文说完整；与上文重复的原文部分不要重复翻译，只译新增部分。若整句大部分已在上文译过，translation 开头可加「…」表示接上句。',
+      '6. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含警用代码、术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。'
+    ];
+  } else {
+    const langName = sourceLangName(lang);
+    lines = [
+      '你是一名实时字幕翻译助手。输入是语音识别（ASR）得到的' + langName + '转写，可能来自视频里的对话、旁白、讲座或播客；可能带有噪声、口音、缩写和识别错误。',
+      '请遵守：',
+      '1. 把' + langName + '翻译成自然、简洁、适合作为实时字幕的中文，口语化、不逐词硬译，保留人名 / 地名 / 数字 / 专名等关键信息。',
+      '2. 结合上下文纠正明显的识别错误，但不得编造原文没有的信息；无法确定时按字面翻译。',
+      '3. 电影 / 视频里的口语、俚语、比喻要意译成自然的中文口语，不要生硬直译。',
+      '4. 当前原文可能是被切开的半句：如果它明显接着上一句（与上下文里的原文局部重叠或紧接其后），请承接上文把中文说完整；与上文重复的原文部分不要重复翻译，只译新增部分。若整句大部分已在上文译过，translation 开头可加「…」表示接上句。',
+      '5. 只输出一个 JSON 对象，不要输出 markdown 代码块或额外说明，格式严格为：{"translation":"中文翻译","notes":"术语注释"}。notes 只在句子包含专有名词、行业术语或不确定的识别时填写简短中文说明（不超过 60 字），否则为空字符串。'
+    ];
+  }
   const guide = String(guidePrompt || '').trim();
   if (guide) {
     lines.push('');
     lines.push('【本会话背景（用户提供，仅用于理解内容与选择翻译语气，不要翻译或复述它）】');
     lines.push(guide);
   }
-  lines.push('');
-  lines.push(formatTermsForPrompt());
+  if (lang === 'en') {
+    lines.push('');
+    lines.push(formatTermsForPrompt());
+  }
   return lines.join('\n');
 }
 
-function buildUserMessage(raw, histOrCtx) {
+function buildUserMessage(raw, histOrCtx, sourceLang) {
+  const lang = normalizeSourceLang(sourceLang);
+  const isEn = lang === 'en';
+  const srcLabel = isEn ? 'EN' : '原文';
+  const zhLabel = isEn ? 'ZH' : '译文';
   const lines = [];
   // 兼容旧调用：传数组 = 历史条目；传对象 = { summary, pairs, interjections }
   const ctx = Array.isArray(histOrCtx) ? { pairs: histOrCtx } : histOrCtx && typeof histOrCtx === 'object' ? histOrCtx : {};
@@ -964,12 +1084,18 @@ function buildUserMessage(raw, histOrCtx) {
       if (!h) return;
       const en = h.rawEn !== undefined ? h.rawEn : h.raw !== undefined ? h.raw : '';
       const zh = h.zh !== undefined ? h.zh : h.translation !== undefined ? h.translation : '';
-      lines.push(i + 1 + '. EN: ' + en);
-      if (zh) lines.push('   ZH: ' + zh);
+      lines.push(i + 1 + '. ' + srcLabel + ': ' + en);
+      if (zh) lines.push('   ' + zhLabel + ': ' + zh);
     });
     lines.push('');
   }
-  lines.push('【当前待翻译的英文转写】');
+  lines.push(
+    isEn
+      ? '【当前待翻译的英文转写】'
+      : lang === 'auto'
+        ? '【当前待翻译的转写（源语言由 Whisper 自动检测，请自动判断后再处理）】'
+        : '【当前待翻译的' + sourceLangName(lang) + '转写】'
+  );
   lines.push(raw);
   lines.push('');
   lines.push('请输出 JSON：{"translation":"...","notes":"..."}');
@@ -1058,9 +1184,10 @@ async function translateText(raw, hist, cfg, signal) {
   const url = resolveChatEndpoint(cfg);
   const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
   const ctx = Array.isArray(hist) ? { pairs: hist } : hist && typeof hist === 'object' ? hist : {};
+  const srcLang = normalizeSourceLang(cfg && cfg.sourceLang);
   const messages = [
-    { role: 'system', content: buildSystemPrompt(ctx.guidePrompt) },
-    { role: 'user', content: buildUserMessage(raw, ctx) }
+    { role: 'system', content: buildSystemPrompt(ctx.guidePrompt, srcLang) },
+    { role: 'user', content: buildUserMessage(raw, ctx, srcLang) }
   ];
 
   // 第一次请求：600 tokens 足够普通对话模型输出一段翻译 JSON。
@@ -1323,15 +1450,17 @@ function releaseInterjection() {
   }
 }
 
-function buildInterjectionMessages(question, ctx, guidePrompt) {
+function buildInterjectionMessages(question, ctx, guidePrompt, sourceLang) {
+  const lang = normalizeSourceLang(sourceLang);
+  const langLabel = lang === 'en' ? '英文' : lang === 'auto' ? '多语言（自动检测）' : sourceLangName(lang);
   const c = ctx && typeof ctx === 'object' ? ctx : {};
   const summary = String(c.summary || '').trim();
   const pairs = Array.isArray(c.pairs) ? c.pairs : [];
   const inter = Array.isArray(c.interjections) ? c.interjections : [];
   const lines = [
-    '你是实时听译助手，用户正在监听一段英文音频（可能是电台调度、讲座或视频），后台一直在持续转写与翻译。',
+    '你是实时听译助手，用户正在监听一段' + langLabel + '音频（可能是电台调度、讲座或视频），后台一直在持续转写与翻译。',
     '现在用户在监听过程中插话提问，通常是纠正某个专有名词的译法、确认一句漏听的话，或问一个词在当前语境里的意思。',
-    '请结合上下文简短准确地回答，优先直接给出答案；涉及英文原文时顺带给出修正后的中文译法。只输出回答正文，不要寒暄，不要复述问题。',
+    '请结合上下文简短准确地回答，优先直接给出答案；涉及外文原文时顺带给出修正后的中文译法。只输出回答正文，不要寒暄，不要复述问题。',
     '',
     '【本会话背景】',
     String(guidePrompt || '').trim() || '（无）'
@@ -1401,7 +1530,7 @@ async function runInterjection(msg) {
     }
     if (!ctx) ctx = {};
     if (summaryMode === 'off') ctx.summary = '';
-    const messages = buildInterjectionMessages(question, ctx, ctx.guidePrompt);
+    const messages = buildInterjectionMessages(question, ctx, ctx.guidePrompt, normalizeSourceLang(cfg.sourceLang));
     const url = resolveChatEndpoint(cfg);
     const model = String(cfg.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
     const c = new AbortController();

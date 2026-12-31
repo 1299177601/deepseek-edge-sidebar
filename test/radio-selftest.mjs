@@ -76,6 +76,7 @@ vm.runInContext(read('radio-offscreen.js'), offCtx, { filename: 'offscreen.js' }
 // 前面的用例会 stub 掉 translateText，这里保留一份真实的引用给后面走完整翻译链路的用例。
 vm.runInContext('globalThis.__origTranslateText = translateText;', offCtx);
 vm.runInContext('globalThis.__origRunQueue = runQueue;', offCtx);
+vm.runInContext('globalThis.__origTranscribe = transcribe;', offCtx);
 await sleep(30);
 
 const runInOff = (code) => vm.runInContext(code, offCtx);
@@ -103,7 +104,7 @@ check('filter: "Thank you." is ignored', () => assert.equal(ign('Thank you.'), t
 check('filter: "(shots fired)" is kept', () => assert.equal(ign('(shots fired)'), false));
 check('filter: "[MUSIC]" is ignored', () => assert.equal(ign('[MUSIC]'), true));
 check('filter: dispatch text is kept', () => assert.equal(ign('Unit 7, shots fired at 5th and Main.'), false));
-check('filter: non-latin is ignored', () => assert.equal(ign('啊啊啊'), true));
+check('filter: non-latin text is kept (multi-language)', () => assert.equal(ign('啊啊啊'), false));
 
 const prompt = runInOff('buildSystemPrompt()');
 check('system prompt contains terms and JSON instruction', () => {
@@ -130,6 +131,26 @@ check('terms data shape', () => {
   );
   assert.equal(t.bad, 0);
   assert.ok(t.tc >= 20 && t.rc >= 3 && t.tm >= 15);
+});
+check('source language: non-English prompts are generic, without the US police term table', () => {
+  const ja = runInOff("buildSystemPrompt('', 'ja')");
+  assert.match(ja, /日语/);
+  assert.doesNotMatch(ja, /BOLO/);
+  const auto = runInOff("buildSystemPrompt('', 'auto')");
+  assert.match(auto, /自动检测/);
+  assert.doesNotMatch(auto, /常见 10-codes：/);
+  const u = runInOff("buildUserMessage('こんにちは', { pairs: [{ rawEn: '前の文', zh: '前一句' }] }, 'ja')");
+  assert.match(u, /日语/);
+  assert.match(u, /原文: 前の文/);
+  assert.match(u, /译文: 前一句/);
+  assert.doesNotMatch(u, /英文转写/);
+  const en = runInOff("buildSystemPrompt('', 'en')");
+  assert.match(en, /BOLO/);
+  assert.match(en, /10-4/);
+  const ask = JSON.parse(runInOff("JSON.stringify(buildInterjectionMessages('这是什么意思？', {}, '', 'ja'))"));
+  assert.match(ask[0].content, /日语/);
+  assert.equal(runInOff("normalizeSourceLang('xx')"), 'en');
+  assert.equal(runInOff("normalizeSourceLang('ja')"), 'ja');
 });
 
 await checkAsync('VAD: needs ~200ms above threshold, slices after 1.2s silence', async () => {
@@ -248,6 +269,14 @@ check('stripOverlap: misaligned overlap with a rewritten head (my assistant / Sh
 check('stripOverlap: shared two-word phrase in the middle is kept', () => {
   const r = runInOff(`stripOverlap('Ladies and gentlemen, thank you for watching this long broadcast.', 'Next up, thank you for your patience.')`);
   assert.equal(r, 'Next up, thank you for your patience.');
+});
+check('stripOverlap: CJK (no spaces) strips duplicated suffix/prefix by characters', () => {
+  assert.equal(
+    runInOff(`stripOverlap('这是第一句中文测试内容', '测试内容，这是第二句')`),
+    '这是第二句'
+  );
+  // 两个字的常见词重合不算重复，保留原文
+  assert.equal(runInOff(`stripOverlap('今天天气不错我们', '我们出发吧')`), '我们出发吧');
 });
 check('trimDanglingTail: drops a half-word cut at the window edge', () => {
   const r = runInOff(`trimDanglingTail("It's the golden age of detectives and li-")`);
@@ -502,6 +531,45 @@ check('offscreen: config maps radioStorage keys; runtime override only accepts k
     runInOff('JSON.stringify(pickRuntimeOverride({ asrUrl: "http://127.0.0.1:8000/v1/audio/transcriptions" }))')
   );
   assert.equal(ovm.asrUrl, 'http://127.0.0.1:8010/v1/audio/transcriptions');
+  assert.equal(picked.sourceLang, 'en');
+  const ja = JSON.parse(runInOff('JSON.stringify(pickConfigFromStorage({ radioSourceLang: "ja" }))'));
+  assert.equal(ja.sourceLang, 'ja');
+  const badLang = JSON.parse(runInOff('JSON.stringify(pickConfigFromStorage({ radioSourceLang: "klingon" }))'));
+  assert.equal(badLang.sourceLang, 'en');
+  const autoLang = JSON.parse(runInOff('JSON.stringify(pickConfigFromStorage({ radioSourceLang: "auto" }))'));
+  assert.equal(autoLang.sourceLang, 'auto');
+  const ovLang = JSON.parse(runInOff('JSON.stringify(pickRuntimeOverride({ sourceLang: "ko" }))'));
+  assert.equal(ovLang.sourceLang, 'ko');
+});
+
+await checkAsync('transcribe: sends language only for a concrete source language; auto omits it', async () => {
+  const prevFetch = offCtx.fetch;
+  const forms = [];
+  offCtx.fetch = async (url, opts) => {
+    forms.push(opts.body);
+    return { ok: true, status: 200, json: async () => ({ text: 'こんにちは' }) };
+  };
+  try {
+    await vm.runInContext(
+      `(async () => {
+        transcribe = __origTranscribe;
+        const b = new Blob(['x']);
+        const base = { asrUrl: 'http://127.0.0.1:8010/v1/audio/transcriptions', asrModel: 'small' };
+        await transcribe(b, { ...base, sourceLang: 'ja' }, undefined, '');
+        await transcribe(b, { ...base, sourceLang: 'auto' }, undefined, '');
+        await transcribe(b, { ...base, sourceLang: 'en' }, undefined, '');
+        transcribe = null;
+      })()`,
+      offCtx
+    );
+  } finally {
+    offCtx.fetch = prevFetch;
+  }
+  assert.equal(forms.length, 3);
+  assert.equal(forms[0].get('language'), 'ja');
+  assert.equal(forms[1].get('language'), null);
+  assert.equal(forms[2].get('language'), 'en');
+  assert.equal(forms[0].get('model'), 'small');
 });
 
 check('sidepanel: every id used via $() exists in sidepanel.html', () => {

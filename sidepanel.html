@@ -341,7 +341,7 @@
       </div>
       <div class="drawer-body">
         <fieldset class="group">
-          <legend>本地 Whisper 转写（英文）</legend>
+          <legend>本地 Whisper 转写</legend>
           <label class="field">
             <span>接口地址</span>
             <input id="setAsrUrl" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8010/v1/audio/transcriptions" />
@@ -351,6 +351,31 @@
             <span>模型名 <em>可选</em></span>
             <input id="setAsrModel" type="text" spellcheck="false" autocomplete="off" placeholder="small" />
             <small>填入服务端加载的模型名（如 small）；留空则不发送 model 字段。</small>
+          </label>
+          <label class="field">
+            <span>源语言（识别语言）</span>
+            <select id="setSourceLang">
+              <option value="en">英语（English）</option>
+              <option value="zh">中文</option>
+              <option value="ja">日语</option>
+              <option value="ko">韩语</option>
+              <option value="fr">法语</option>
+              <option value="de">德语</option>
+              <option value="es">西班牙语</option>
+              <option value="pt">葡萄牙语</option>
+              <option value="it">意大利语</option>
+              <option value="ru">俄语</option>
+              <option value="ar">阿拉伯语</option>
+              <option value="hi">印地语</option>
+              <option value="th">泰语</option>
+              <option value="vi">越南语</option>
+              <option value="id">印尼语</option>
+              <option value="tr">土耳其语</option>
+              <option value="nl">荷兰语</option>
+              <option value="pl">波兰语</option>
+              <option value="auto">自动检测（由 Whisper 判断源语言）</option>
+            </select>
+            <small>Whisper 按这个语言识别音频，选错会听成乱码或别的语言。英语：转写后翻译成中文并做美国警用术语解读；其他语言：把转写翻成中文（不套用警用术语表）；自动检测：由 Whisper 判断源语言，适合不确定语言时使用（需要本地 Whisper 服务更新到新版）。</small>
           </label>
         </fieldset>
 
@@ -385,7 +410,7 @@
           <label class="field">
             <span>携带历史条数</span>
             <input id="setHistoryCount" type="number" min="0" max="12" step="1" />
-            <small>调用 DeepSeek 时携带最近几条已完成的英文原文与中文译文（0~12，默认 6；数字越大越连贯也越贵）。</small>
+            <small>调用 DeepSeek 时携带最近几条已完成的原文与中文译文（0~12，默认 6；数字越大越连贯也越贵）。</small>
           </label>
           <label class="field">
             <span>上下文截断策略</span>
