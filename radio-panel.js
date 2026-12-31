@@ -1435,6 +1435,17 @@ function bindEvents() {
     askBox.addEventListener('wheel', (e) => {
       if (e.deltaY < 0) releaseAskAutoScroll();
     }, { passive: true });
+    // 面板隐藏期间渲染插话时布局高度为 0，scrollTop 设不进去；面板显示 / 改变尺寸时补一次贴底。
+    if (typeof ResizeObserver !== 'undefined') {
+      try {
+        const askRo = new ResizeObserver(() => {
+          if (askStick) stickAskToBottom();
+        });
+        askRo.observe(askBox);
+      } catch (e) {
+        /* ignore */
+      }
+    }
   }
 
   // 兜底：列表 DOM 任何变化（新增、译文/注释渲染）、容器尺寸变化（打开面板、
@@ -1563,7 +1574,12 @@ function openOverlay() {
   }
   if (root) {
     refreshTargetHint();
-    requestAnimationFrame(() => stickToBottom());
+    requestAnimationFrame(() => {
+      stickToBottom();
+      // 打开面板时布局才恢复，插话区也要重新贴底到最新一条
+      askStick = true;
+      stickAskToBottom();
+    });
   }
 }
 
