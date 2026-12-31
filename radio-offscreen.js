@@ -1131,6 +1131,7 @@ async function postChat(url, body, key, signal) {
         detail = txt;
       }
     } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
       /* ignore */
     }
     throw new Error('DeepSeek 接口返回 ' + res.status + (detail ? '：' + String(detail).slice(0, 300) : ''));
@@ -1140,6 +1141,7 @@ async function postChat(url, body, key, signal) {
   try {
     data = await res.json();
   } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
     throw new Error('DeepSeek 接口返回的不是合法 JSON');
   }
   return data;

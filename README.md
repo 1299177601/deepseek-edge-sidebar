@@ -177,7 +177,7 @@ node test/radio-selftest.mjs    # 电台自测：译文解析/过滤/提示词/�
 node test/edge-cdp.test.mjs    # 可选：用无头 Edge 加载扩展跑端到端冒烟，需要 Edge 在默认安装路径
 ```
 
-`test/radio-selftest.mjs` 在 Node 的 `vm` 里加载 `radio-terms.js`、`radio-sessions.js` 与 `radio-offscreen.js`（桩掉 chrome 与 fetch），验证译文 JSON 解析与兜底、纯非语音片段过滤、系统提示词与本会话提示词/摘要/双语上下文/插话的拼接、术语表结构、VAD 起音/1.2s 静音切片、视频模式固定窗口切段与静音窗口跳过、相邻窗口 2 秒重叠打包（文件头只出现一次）、重叠文本去重（完全对齐 + 错位最长公共片段 + 截断残词清理）与 Whisper prompt 传递、WebM 打包（文件头只出现一次 + 预卷缓冲）、background 的启动/停止/重复启动/启动失败串行队列、侧栏 `$('id')` 与 sidepanel.html 中 id 的对齐、manifest 引用文件存在；以及本轮新增：历史条数默认 6 且夹取 0–12、摘要模式关闭、会话模块的增删改查与按 id 去重、摘要 + 最近 N 对 + 插话的上下文组装、插话纠错的提示词/端点纠正/入口校验/抢占打断翻译并在回答完成后自动重排重试/翻译队列等待插话完成，共 42 项。
+`test/radio-selftest.mjs` 在 Node 的 `vm` 里加载 `radio-terms.js`、`radio-sessions.js` 与 `radio-offscreen.js`（桩掉 chrome 与 fetch），验证译文 JSON 解析与兜底、纯非语音片段过滤、系统提示词与本会话提示词/摘要/双语上下文/插话的拼接、术语表结构、VAD 起音/1.2s 静音切片、视频模式固定窗口切段与静音窗口跳过、相邻窗口 2 秒重叠打包（文件头只出现一次）、重叠文本去重（完全对齐 + 错位最长公共片段 + 截断残词清理）与 Whisper prompt 传递、WebM 打包（文件头只出现一次 + 预卷缓冲）、background 的启动/停止/重复启动/启动失败串行队列、侧栏 `$('id')` 与 sidepanel.html 中 id 的对齐、manifest 引用文件存在；以及本轮新增：历史条数默认 6 且夹取 0–12、摘要模式关闭、会话模块的增删改查与按 id 去重、摘要 + 最近 N 对 + 插话的上下文组装、插话纠错的提示词/端点纠正/入口校验/抢占打断翻译并在回答完成后自动重排重试/翻译队列等待插话完成、DeepSeek 响应体读取阶段被 abort 时不误报「不是合法 JSON」，共 43 项。
 
 `test/edge-cdp.test.mjs` 会以临时 profile 启动无头 Edge，加载本扩展，mock `window.fetch` 验证流式输出、请求头、历史落盘、会话切换、清空会话、HTTP 401 错误提示、网页读取开关与手动读取、自定义快捷键与截图、图片消息、思考强度请求参数、等待三点动画与思考逐行动画、记忆面板与卡片/条目注入（稳定前缀 + 动态块）、候选扫描与接受、IndexedDB 持久化、自动摘要按轮次触发、缓存命中率显示与 usage 持久化、协议适配层（设置里切换 OpenAI 兼容协议、分协议保存、OpenAI 请求构造 / 流式 / usage 归一化、思考档位禁用），共 22 项，不会消耗真实 API Key。
 

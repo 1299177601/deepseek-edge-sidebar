@@ -765,6 +765,58 @@ await checkAsync('interjection: translation queue waits until the interjection f
   assert.deepEqual(r, { before: false, stillBefore: false, resumed: true, busy: false });
 });
 
+await checkAsync('postChat: AbortError while reading response body propagates instead of becoming invalid JSON', async () => {
+  let call = 0;
+  offCtx.fetch = async () => {
+    call++;
+    if (call === 1) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+      };
+    }
+    if (call === 2) {
+      return {
+        ok: false,
+        status: 403,
+        text: async () => {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('bad json');
+      }
+    };
+  };
+  try {
+    const r = JSON.parse(
+      await runInOff(`(async () => {
+        const out = {};
+        try { await postChat('http://x', {}, 'k'); out.jsonAbort = ''; } catch (e) { out.jsonAbort = e.name; }
+        try { await postChat('http://x', {}, 'k'); out.textAbort = ''; } catch (e) { out.textAbort = e.name; }
+        try { await postChat('http://x', {}, 'k'); out.badJson = ''; } catch (e) { out.badJson = e.message; }
+        return JSON.stringify(out);
+      })()`)
+    );
+    assert.equal(r.jsonAbort, 'AbortError');
+    assert.equal(r.textAbort, 'AbortError');
+    assert.equal(r.badJson, 'DeepSeek 接口返回的不是合法 JSON');
+  } finally {
+    offCtx.fetch = undefined;
+  }
+});
+
 check('manifest: JSON valid and referenced files exist', () => {
   const m = JSON.parse(read('manifest.json'));
   assert.equal(m.manifest_version, 3);
