@@ -1376,49 +1376,139 @@ async function translateText(raw, hist, cfg, signal) {
   return parseTranslation(content);
 }
 
-// 向 DeepSeek chat/completions 发一次请求并返回解析后的 JSON；统一错误文案。
-async function postChat(url, body, key, signal) {
-  let res;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + key
-      },
-      body: JSON.stringify(body),
-      signal
-    });
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
-    throw new Error('无法连接 DeepSeek 接口：' + ((err && err.message) || String(err)));
+// 主动中止（插话打断 / 停止监听）时，浏览器在读取响应体阶段抛出的错误不一定是
+// AbortError（可能是 TypeError: Failed to fetch 等）。只要 signal 已经 aborted，
+// 一律按 AbortError 处理，避免被上层误判成「响应不是合法 JSON」。
+function throwIfAborted(signal, err) {
+  if (err && err.name === 'AbortError') throw err;
+  if (signal && signal.aborted) {
+    const e = new Error('aborted');
+    e.name = 'AbortError';
+    e.reason = signal.reason;
+    throw e;
   }
+}
 
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const txt = await res.text();
-      try {
-        const j = JSON.parse(txt);
-        detail = (j && j.error && (j.error.message || j.error)) || txt;
-      } catch (e) {
-        detail = txt;
-      }
-    } catch (e) {
-      if (e && e.name === 'AbortError') throw e;
-      /* ignore */
+// 两次尝试之间等一小会儿；期间收到中止信号就立刻抛 AbortError，不再重试。
+function retryDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const aborted = () => {
+      const e = new Error('aborted');
+      e.name = 'AbortError';
+      return e;
+    };
+    if (signal && signal.aborted) {
+      reject(aborted());
+      return;
     }
-    throw new Error('DeepSeek 接口返回 ' + res.status + (detail ? '：' + String(detail).slice(0, 300) : ''));
-  }
+    const t = setTimeout(() => {
+      if (signal && signal.aborted) reject(aborted());
+      else resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          reject(aborted());
+        },
+        { once: true }
+      );
+    }
+  });
+}
 
-  let data;
-  try {
-    data = await res.json();
-  } catch (e) {
-    if (e && e.name === 'AbortError') throw e;
-    throw new Error('DeepSeek 接口返回的不是合法 JSON');
+// 向 DeepSeek chat/completions 发请求并返回解析后的 JSON；统一错误文案。
+// 偶发瞬时故障（连不上、5xx/429、200 但响应体不是合法 JSON / 读取响应中断）自动重试一次；
+// 4xx 与主动中止（插话打断/停止监听）不重试。
+async function postChat(url, body, key, signal) {
+  const maxAttempts = 2;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let res = null;
+    try {
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + key
+          },
+          body: JSON.stringify(body),
+          signal
+        });
+      } catch (err) {
+        throwIfAborted(signal, err);
+        const e = new Error('无法连接 DeepSeek 接口：' + ((err && err.message) || String(err)));
+        e.retryable = true;
+        throw e;
+      }
+
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const txt = await res.text();
+          try {
+            const j = JSON.parse(txt);
+            detail = (j && j.error && (j.error.message || j.error)) || txt;
+          } catch (e) {
+            detail = txt;
+          }
+        } catch (e) {
+          throwIfAborted(signal, e);
+          /* ignore */
+        }
+        const e = new Error('DeepSeek 接口返回 ' + res.status + (detail ? '：' + String(detail).slice(0, 300) : ''));
+        e.retryable = res.status >= 500 || res.status === 429;
+        throw e;
+      }
+
+      // 先留一份克隆用于在解析失败时取样响应内容（不影响正常路径的 res.json()）。
+      const clone = typeof res.clone === 'function' ? res.clone() : null;
+      try {
+        return await res.json();
+      } catch (e) {
+        throwIfAborted(signal, e);
+        const ct =
+          res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') || '未知' : '未知';
+        let snippet = '';
+        try {
+          if (clone && typeof clone.text === 'function') snippet = String(await clone.text());
+          else if (typeof res.text === 'function') snippet = String(await res.text());
+        } catch (e2) {
+          throwIfAborted(signal, e2);
+          /* 拿不到响应内容也没关系，至少保留状态码与 Content-Type */
+        }
+        snippet = snippet.replace(/\s+/g, ' ').trim().slice(0, 140);
+        let err;
+        if (e && e.name === 'SyntaxError') {
+          err = new Error(
+            'DeepSeek 接口返回的不是合法 JSON（HTTP ' +
+              res.status +
+              '，Content-Type: ' +
+              ct +
+              (snippet ? '，响应开头：' + snippet : '') +
+              '）'
+          );
+        } else {
+          err = new Error('读取 DeepSeek 响应失败：' + ((e && e.message) || String(e)) + '（HTTP ' + res.status + '）');
+        }
+        err.retryable = true;
+        throw err;
+      }
+    } catch (err) {
+      lastErr = err;
+      if (signal && signal.aborted) {
+        const ae = new Error('aborted');
+        ae.name = 'AbortError';
+        ae.reason = signal.reason;
+        throw ae;
+      }
+      if (!err || !err.retryable || attempt >= maxAttempts) throw err;
+      await retryDelay(600, signal);
+    }
   }
-  return data;
+  throw lastErr || new Error('DeepSeek 请求失败');
 }
 
 // 从推理型模型（如带 thinking 的 flash 模型）的 reasoning_content 里提取 {"translation":...,"notes":...}。
@@ -1543,7 +1633,7 @@ async function processSegment(job, session) {
     result = await translateText(raw, histOrCtx, { ...config }, c2.signal);
   } catch (err) {
     if (session !== activeSession) return;
-    if (err && err.name === 'AbortError') {
+    if ((err && err.name === 'AbortError') || (c2.signal && c2.signal.aborted)) {
       if (c2.signal && c2.signal.reason === 'interjection') {
         // 插话抢占了这次翻译：放回队首，等插话回答完再翻（不显示失败）。
         queue.unshift({ ...job, resume: { item, raw } });

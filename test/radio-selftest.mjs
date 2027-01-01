@@ -879,7 +879,92 @@ await checkAsync('postChat: AbortError while reading response body propagates in
     );
     assert.equal(r.jsonAbort, 'AbortError');
     assert.equal(r.textAbort, 'AbortError');
-    assert.equal(r.badJson, 'DeepSeek 接口返回的不是合法 JSON');
+    assert.match(r.badJson, /^DeepSeek 接口返回的不是合法 JSON（HTTP 200，Content-Type: 未知/);
+  } finally {
+    offCtx.fetch = undefined;
+  }
+});
+
+await checkAsync('postChat: transient non-JSON 200 response is retried once and then succeeds', async () => {
+  let call = 0;
+  offCtx.fetch = async () => {
+    call++;
+    if (call === 1) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html' },
+        clone: () => ({ text: async () => '<html>502 Bad Gateway</html>' }),
+        json: async () => {
+          throw new SyntaxError('bad json');
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      clone: () => ({ text: async () => '' }),
+      json: async () => ({ choices: [{ message: { content: '{"translation":"ok","notes":""}' } }] })
+    };
+  };
+  try {
+    const r = JSON.parse(
+      await runInOff(
+        "postChat('http://x', {}, 'k').then((d) => JSON.stringify({ content: d.choices[0].message.content }))"
+      )
+    );
+    assert.equal(call, 2);
+    assert.equal(r.content, '{"translation":"ok","notes":""}');
+  } finally {
+    offCtx.fetch = undefined;
+  }
+});
+
+await checkAsync('postChat: body-read TypeError after abort is treated as AbortError, not invalid JSON', async () => {
+  const r = JSON.parse(
+    await runInOff(`(async () => {
+      const ctrl = new AbortController();
+      fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        clone: () => ({ text: async () => '' }),
+        json: async () => { ctrl.abort('interjection'); throw new TypeError('Failed to fetch'); }
+      });
+      try {
+        await postChat('http://x', {}, 'k', ctrl.signal);
+        return JSON.stringify({ name: 'NO_ERROR' });
+      } catch (e) {
+        return JSON.stringify({ name: e.name, reason: e.reason || '' });
+      } finally {
+        fetch = undefined;
+      }
+    })()`)
+  );
+  assert.equal(r.name, 'AbortError');
+  assert.equal(r.reason, 'interjection');
+});
+
+await checkAsync('postChat: 4xx is not retried', async () => {
+  let call = 0;
+  offCtx.fetch = async () => {
+    call++;
+    return {
+      ok: false,
+      status: 400,
+      text: async () => JSON.stringify({ error: { message: 'Bad Request' } })
+    };
+  };
+  try {
+    let msg = '';
+    try {
+      await runInOff("postChat('http://x', {}, 'k')");
+    } catch (e) {
+      msg = String(e && e.message);
+    }
+    assert.equal(call, 1);
+    assert.match(msg, /DeepSeek 接口返回 400：Bad Request/);
   } finally {
     offCtx.fetch = undefined;
   }
