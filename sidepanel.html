@@ -398,6 +398,11 @@
             <span>模型</span>
             <input id="setDeepseekModel" type="text" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
           </label>
+          <label class="field">
+            <span>最大输出 tokens</span>
+            <input id="setMaxTokens" type="number" min="256" max="32768" step="1" />
+            <small>翻译请求的输出上限（包含推理模型的思考内容），默认 8000，范围 256–32768。若报「DeepSeek 返回为空（finish_reason=length、推理内容长度…）」，可把它调大，或把模型换成 deepseek-chat。</small>
+          </label>
         </fieldset>
 
         <fieldset class="group">

@@ -642,6 +642,78 @@ check('config: historyCount default 6 and clamped to 0..12; summaryMode off hono
   assert.equal(r2.lo, 0);
 });
 
+check('maxTokens: default 8000, clamped to 256..32768, mapped from storage', () => {
+  const r = JSON.parse(
+    runInOff(`JSON.stringify({
+      def: DEFAULT_CONFIG.maxTokens,
+      hi: clampMaxTokens(999999),
+      lo: clampMaxTokens(1),
+      bad: clampMaxTokens('abc'),
+      str: clampMaxTokens('12000'),
+      picked: pickConfigFromStorage({ radioMaxTokens: 1234 }).maxTokens,
+      pickedHi: pickConfigFromStorage({ radioMaxTokens: 999999 }).maxTokens,
+      pickedBad: pickConfigFromStorage({ radioMaxTokens: 'abc' }).maxTokens,
+      ov: pickRuntimeOverride({ maxTokens: 4321 }).maxTokens
+    })`)
+  );
+  assert.equal(r.def, 8000);
+  assert.equal(r.hi, 32768);
+  assert.equal(r.lo, 256);
+  assert.equal(r.bad, 8000);
+  assert.equal(r.str, 12000);
+  assert.equal(r.picked, 1234);
+  assert.equal(r.pickedHi, 32768);
+  assert.equal(r.pickedBad, 8000);
+  assert.equal(r.ov, 4321);
+});
+
+await checkAsync('translate: uses maxTokens from config, doubles once on empty content, capped at 32768', async () => {
+  const prevFetch = offCtx.fetch;
+  const calls = [];
+  runInOff('globalThis.__mtPrevTranslate = translateText; translateText = __origTranslateText;');
+  offCtx.fetch = async (url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    const content = calls.length === 2 ? '{"translation":"你好","notes":""}' : '';
+    return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: 'length', message: { content } }] }) };
+  };
+  try {
+    const r = JSON.parse(
+      await runInOff(`(async () => {
+        const out = await translateText('Hello', [], { deepseekKey: 'sk-test', deepseekModel: 'deepseek-chat', maxTokens: 900 }, undefined);
+        return JSON.stringify(out);
+      })()`)
+    );
+    assert.equal(r.translation, '你好');
+  } finally {
+    offCtx.fetch = prevFetch;
+  }
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].max_tokens, 900);
+  assert.equal(calls[1].max_tokens, 1800);
+
+  // 上限：预算已经是 32768 时不再重试，直接报错并提示去设置里调大
+  const capCalls = [];
+  offCtx.fetch = async (url, opts) => {
+    capCalls.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ choices: [{ finish_reason: 'length', message: { content: '' } }] }) };
+  };
+  try {
+    let message = '';
+    try {
+      await runInOff(`translateText('Hello', [], { deepseekKey: 'sk-test', deepseekModel: 'deepseek-chat', maxTokens: 32768 }, undefined)`);
+    } catch (e) {
+      message = e.message;
+    }
+    assert.equal(capCalls.length, 1);
+    assert.equal(capCalls[0].max_tokens, 32768);
+    assert.match(message, /max_tokens=32768/);
+    assert.match(message, /最大输出 tokens/);
+  } finally {
+    offCtx.fetch = prevFetch;
+  }
+  runInOff('translateText = globalThis.__mtPrevTranslate; delete globalThis.__mtPrevTranslate;');
+});
+
 await checkAsync('RadioSessions: session CRUD, upsert by id, context assembly (memory fallback)', async () => {
   assert.equal(runInOff('typeof RadioSessions'), 'object');
   const res = JSON.parse(
@@ -798,7 +870,7 @@ await checkAsync('interjection: aborts the in-flight translation, answers with s
     assert.match(sys, /上一句/);
     // 第 3 次调用是重试的翻译：仍是原来的英文片段，没有重新转写
     assert.equal(st.calls[2].body.messages[1].content.includes('Hello'), true);
-    assert.equal(st.calls[2].body.max_tokens, 600);
+    assert.equal(st.calls[2].body.max_tokens, 8000);
     const after = messages.slice(base);
     const ask = after.filter((m) => m.type === 'radio:interjection');
     assert.equal(ask.length, 1);

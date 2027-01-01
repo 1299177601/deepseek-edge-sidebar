@@ -57,6 +57,9 @@ const DEFAULT_CONFIG = {
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
   deepseekModel: 'deepseek-chat',
+  // 翻译请求的最大输出 token 数（包含推理模型的思考内容）。推理型模型（如 deepseek-flash）
+  // 思考较长时会把额度耗尽、content 为空；这里改成可配置，不再写死 600/2000。
+  maxTokens: 8000,
   thresholdDb: -40,
   silenceMs: 1200,
   historyCount: 6,
@@ -66,6 +69,14 @@ const DEFAULT_CONFIG = {
   segmentMode: 'vad',
   fixedSegmentMs: 10000
 };
+
+const MAX_TOKENS_LIMIT = 32768; // 单次请求的输出上限（含推理模型的思考 token）
+
+function clampMaxTokens(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return DEFAULT_CONFIG.maxTokens;
+  return Math.min(MAX_TOKENS_LIMIT, Math.max(256, Math.round(n)));
+}
 
 const MAX_SUBTITLES = 120;
 const MAX_QUEUE = 8;
@@ -198,6 +209,7 @@ const STORAGE_KEYS = {
   radioDeepseekUrl: 'deepseekUrl',
   radioDeepseekKey: 'deepseekKey',
   radioDeepseekModel: 'deepseekModel',
+  radioMaxTokens: 'maxTokens',
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
   radioHistoryCount: 'historyCount',
@@ -220,6 +232,7 @@ function pickConfigFromStorage(data) {
   }
   out.asrUrl = normalizeAsrUrl(out.asrUrl);
   out.sourceLang = normalizeSourceLang(out.sourceLang);
+  out.maxTokens = clampMaxTokens(out.maxTokens);
   return out;
 }
 
@@ -234,6 +247,7 @@ function pickRuntimeOverride(override) {
   }
   if (out.asrUrl !== undefined) out.asrUrl = normalizeAsrUrl(out.asrUrl);
   if (out.sourceLang !== undefined) out.sourceLang = normalizeSourceLang(out.sourceLang);
+  if (out.maxTokens !== undefined) out.maxTokens = clampMaxTokens(out.maxTokens);
   return out;
 }
 
@@ -1337,8 +1351,9 @@ async function translateText(raw, hist, cfg, signal) {
     { role: 'user', content: buildUserMessage(raw, ctx, srcLang) }
   ];
 
-  // 第一次请求：600 tokens 足够普通对话模型输出一段翻译 JSON。
-  let maxTokens = 600;
+  // 输出预算（含推理模型的思考 token）来自电台设置「最大输出 tokens」，默认 8000。
+  // 普通对话模型输出很短、用不到上限；推理型模型思考较长时不会再被 600/2000 卡死。
+  let maxTokens = clampMaxTokens(cfg && cfg.maxTokens);
   let data = await postChat(url, { model, temperature: 0.15, max_tokens: maxTokens, stream: false, messages }, key, signal);
   let choice = data && data.choices && data.choices[0];
   let msg = choice && choice.message;
@@ -1351,15 +1366,18 @@ async function translateText(raw, hist, cfg, signal) {
     if (salvaged) return salvaged;
   }
   if (!content) {
-    // 仍为空：加大额度重试一次（推理内容很长时 600 tokens 会被耗尽）。
-    maxTokens = 2000;
-    data = await postChat(url, { model, temperature: 0.15, max_tokens: maxTokens, stream: false, messages }, key, signal);
-    choice = data && data.choices && data.choices[0];
-    msg = choice && choice.message;
-    content = String((msg && msg.content) || '').trim();
-    if (!content && msg) {
-      const salvaged = extractTranslationFromReasoning(msg.reasoning_content);
-      if (salvaged) return salvaged;
+    // 仍为空：预算翻倍再试一次（不超过上限）；推理内容特别长时单次额度仍可能不够。
+    const bigger = Math.min(maxTokens * 2, MAX_TOKENS_LIMIT);
+    if (bigger > maxTokens) {
+      maxTokens = bigger;
+      data = await postChat(url, { model, temperature: 0.15, max_tokens: maxTokens, stream: false, messages }, key, signal);
+      choice = data && data.choices && data.choices[0];
+      msg = choice && choice.message;
+      content = String((msg && msg.content) || '').trim();
+      if (!content && msg) {
+        const salvaged = extractTranslationFromReasoning(msg.reasoning_content);
+        if (salvaged) return salvaged;
+      }
     }
   }
   if (!content) {
@@ -1370,7 +1388,7 @@ async function translateText(raw, hist, cfg, signal) {
         String((msg && msg.reasoning_content) || '').length +
         '，max_tokens=' +
         maxTokens +
-        '）。可在电台设置里把模型改成 deepseek-chat 后重试。'
+        '）。可在电台设置里调大「最大输出 tokens」，或把模型改成 deepseek-chat 后重试。'
     );
   }
   return parseTranslation(content);

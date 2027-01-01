@@ -14,6 +14,7 @@ const DEFAULTS = {
   deepseekUrl: 'https://api.deepseek.com/chat/completions',
   deepseekKey: '',
   deepseekModel: 'deepseek-chat',
+  maxTokens: 8000,
   thresholdDb: -40,
   silenceMs: 1200,
   historyCount: 6,
@@ -38,6 +39,7 @@ const STORAGE_KEYS = {
   radioDeepseekUrl: 'deepseekUrl',
   radioDeepseekKey: 'deepseekKey',
   radioDeepseekModel: 'deepseekModel',
+  radioMaxTokens: 'maxTokens',
   radioThresholdDb: 'thresholdDb',
   radioSilenceMs: 'silenceMs',
   radioHistoryCount: 'historyCount',
@@ -439,6 +441,7 @@ function fillSettings() {
   $('setDeepseekUrl').value = cfg.deepseekUrl || '';
   $('setDeepseekKey').value = cfg.deepseekKey || '';
   $('setDeepseekModel').value = cfg.deepseekModel || '';
+  if ($('setMaxTokens')) $('setMaxTokens').value = String(cfg.maxTokens || DEFAULTS.maxTokens);
   $('setSilenceMs').value = String(cfg.silenceMs || DEFAULTS.silenceMs);
   $('setHistoryCount').value = String(clamp(Number(cfg.historyCount), 0, 12));
   $('setSummaryMode').value = cfg.summaryMode === 'off' ? 'off' : 'auto';
@@ -456,6 +459,9 @@ function syncFormToConfig() {
   cfg.deepseekUrl = $('setDeepseekUrl').value.trim();
   cfg.deepseekKey = $('setDeepseekKey').value.trim();
   cfg.deepseekModel = $('setDeepseekModel').value.trim();
+  const maxTokens = parseInt($('setMaxTokens').value, 10);
+  cfg.maxTokens = Number.isFinite(maxTokens) ? clamp(maxTokens, 256, 32768) : DEFAULTS.maxTokens;
+  $('setMaxTokens').value = String(cfg.maxTokens);
 
   const silence = parseInt($('setSilenceMs').value, 10);
   cfg.silenceMs = Number.isFinite(silence) ? clamp(silence, 500, 5000) : DEFAULTS.silenceMs;
@@ -1556,6 +1562,7 @@ function bindEvents() {
     'setDeepseekUrl',
     'setDeepseekKey',
     'setDeepseekModel',
+    'setMaxTokens',
     'setSilenceMs',
     'setHistoryCount',
     'setSummaryMode'
@@ -1726,6 +1733,9 @@ async function init() {
     cfg.fixedSegmentMs = Number.isFinite(Number(cfg.fixedSegmentMs))
       ? clamp(Number(cfg.fixedSegmentMs), 3000, 60000)
       : DEFAULTS.fixedSegmentMs;
+    cfg.maxTokens = Number.isFinite(Number(cfg.maxTokens))
+      ? clamp(Math.round(Number(cfg.maxTokens)), 256, 32768)
+      : DEFAULTS.maxTokens;
   } catch (e) {
     cfg = { ...DEFAULTS };
   }
