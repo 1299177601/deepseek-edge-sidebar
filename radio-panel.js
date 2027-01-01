@@ -68,6 +68,34 @@ const SOURCE_LANG_CODES = [
   'nl',
   'pl'
 ];
+
+// 给「测试连接」结果展示用的语言中文名（与设置下拉的选项文案一致）。
+const SOURCE_LANG_LABELS = {
+  auto: '自动检测',
+  en: '英语',
+  zh: '中文',
+  ja: '日语',
+  ko: '韩语',
+  fr: '法语',
+  de: '德语',
+  es: '西班牙语',
+  pt: '葡萄牙语',
+  it: '意大利语',
+  ru: '俄语',
+  ar: '阿拉伯语',
+  hi: '印地语',
+  th: '泰语',
+  vi: '越南语',
+  id: '印尼语',
+  tr: '土耳其语',
+  nl: '荷兰语',
+  pl: '波兰语'
+};
+
+function sourceLangLabel(code) {
+  const c = normalizeSourceLang(code);
+  return (SOURCE_LANG_LABELS[c] || c) + '（' + c + '）';
+}
 function normalizeSourceLang(v) {
   const s = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
   return SOURCE_LANG_CODES.includes(s) ? s : 'en';
@@ -195,6 +223,141 @@ function sendAsk(msg) {
     }
     setTimeout(() => finish({ ok: false, error: '插话发送超时' }), 3000);
   });
+}
+
+// 连接测试用的请求/响应封装：超时按调用方给的时长决定（DeepSeek 一次最小请求可能要好几秒）。
+function sendTest(msg, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) {
+          finish({ ok: false, error: '测试通道未响应：' + chrome.runtime.lastError.message });
+          return;
+        }
+        finish(res || { ok: false, error: '测试通道未响应' });
+      });
+    } catch (e) {
+      finish({ ok: false, error: String((e && e.message) || e) });
+    }
+    setTimeout(() => finish({ ok: false, error: '测试超时（' + Math.round(timeoutMs / 1000) + ' 秒内无响应）' }), timeoutMs);
+  });
+}
+
+let connTesting = false;
+
+// 把两次探测的结果画进设置抽屉里的 #testResult。全部用 textContent，避免任何注入。
+function renderConnResults(asr, ds) {
+  const box = $('testResult');
+  if (!box) return;
+  box.textContent = '';
+  box.hidden = false;
+
+  const addRow = (title, ok, lines) => {
+    const row = document.createElement('div');
+    row.className = 'conn-row ' + (ok ? 'ok' : 'fail');
+    const head = document.createElement('div');
+    head.className = 'conn-head';
+    const badge = document.createElement('span');
+    badge.className = 'conn-badge';
+    badge.textContent = ok ? '✓' : '✗';
+    const name = document.createElement('b');
+    name.textContent = title;
+    head.appendChild(badge);
+    head.appendChild(name);
+    row.appendChild(head);
+    for (const text of lines) {
+      const line = document.createElement('div');
+      line.className = 'conn-line';
+      line.textContent = text;
+      row.appendChild(line);
+    }
+    box.appendChild(row);
+  };
+
+  // ---- Whisper ----
+  {
+    const lines = [];
+    if (asr && asr.ok) {
+      lines.push('已连通' + (asr.status ? '（HTTP ' + asr.status + (asr.ms !== undefined ? '，' + asr.ms + ' ms' : '') + '）' : ''));
+      const dl = String(asr.defaultLanguage || '');
+      lines.push('服务端默认语言：' + (dl ? dl + (dl === 'auto' ? '（自动检测）' : '') : '未报告（服务端可能是旧版）'));
+      const loaded = Array.isArray(asr.loadedModels) && asr.loadedModels.length ? asr.loadedModels.join('、') : (asr.defaultModel || '未知');
+      lines.push('已加载模型：' + loaded);
+    } else {
+      lines.push('未连通：' + ((asr && asr.error) || '未知错误'));
+      if (asr && asr.url) lines.push('检查地址：' + asr.url);
+    }
+    const cur = normalizeSourceLang(cfg.sourceLang);
+    lines.push('扩展当前源语言：' + sourceLangLabel(cur));
+    lines.push(cur === 'auto' ? '请求方式：不发送 language 字段，由 Whisper 自动检测' : '请求方式：发送 language=' + cur);
+    addRow('本地 Whisper', !!(asr && asr.ok), lines);
+  }
+
+  // ---- DeepSeek ----
+  {
+    const lines = [];
+    if (ds && ds.ok) {
+      lines.push('已连通' + (ds.ms !== undefined ? '（' + ds.ms + ' ms）' : ''));
+      lines.push('请求模型：' + (ds.model || '（未知）') + ' · 响应模型：' + (ds.returnedModel || '响应未带 model 字段'));
+    } else {
+      lines.push('未连通：' + ((ds && ds.error) || '未知错误'));
+      if (ds && ds.model) {
+        lines.push('请求模型：' + ds.model + (ds.returnedModel ? ' · 响应模型：' + ds.returnedModel : ''));
+      }
+    }
+    if (ds && ds.url) lines.push('接口地址：' + ds.url);
+    addRow('DeepSeek 翻译', !!(ds && ds.ok), lines);
+  }
+}
+
+async function runConnectionTests() {
+  if (connTesting) return;
+  connTesting = true;
+  const btn = $('testConnBtn');
+  const box = $('testResult');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '测试中…';
+  }
+  if (box) {
+    box.hidden = false;
+    box.textContent = '正在测试本地 Whisper 与 DeepSeek 连接…';
+  }
+  try {
+    // 未监听时 offscreen 不存在；先让 background 创建它（不改变监听状态），再并发探测两个接口。
+    const ensured = await sendTest({ type: 'radio:ensure-offscreen' }, 8000);
+    if (!ensured || !ensured.ok) {
+      const err = '无法创建/连接离屏文档：' + ((ensured && ensured.error) || '未返回结果');
+      renderConnResults({ ok: false, error: err }, { ok: false, error: err });
+      return;
+    }
+    const [asr, ds] = await Promise.all([
+      sendTest({ type: 'radio:test-asr', asrUrl: cfg.asrUrl }, 9000),
+      sendTest(
+        {
+          type: 'radio:test-deepseek',
+          cfg: { deepseekUrl: cfg.deepseekUrl, deepseekKey: cfg.deepseekKey, deepseekModel: cfg.deepseekModel }
+        },
+        25000
+      )
+    ]);
+    renderConnResults(asr, ds);
+  } catch (e) {
+    const err = String((e && e.message) || e);
+    renderConnResults({ ok: false, error: err }, { ok: false, error: err });
+  } finally {
+    connTesting = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '测试连接（Whisper + DeepSeek）';
+    }
+  }
 }
 
 function showNotice(level, text) {
@@ -1404,6 +1567,7 @@ function bindEvents() {
   }
 
   $('settingsBtn').addEventListener('click', openDrawer);
+  if ($('testConnBtn')) $('testConnBtn').addEventListener('click', runConnectionTests);
   $('drawerClose').addEventListener('click', closeDrawer);
   $('drawerBackdrop').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (ev) => {

@@ -1275,3 +1275,88 @@ input[type="range"]:focus-visible {
 .ask-send:active {
   transform: scale(.94);
 }
+
+/* ---------- 设置抽屉：连接测试 ---------- */
+.conn-test {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .025);
+}
+.test-btn {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 176, 32, .45);
+  background: rgba(255, 176, 32, .1);
+  color: #ffd77a;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, transform .12s ease;
+}
+.test-btn:hover:not(:disabled) {
+  background: rgba(255, 176, 32, .18);
+  border-color: var(--accent);
+}
+.test-btn:active:not(:disabled) {
+  transform: scale(.985);
+}
+.test-btn:disabled {
+  opacity: .6;
+  cursor: default;
+}
+.conn-result {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+  word-break: break-word;
+}
+.conn-result[hidden] {
+  display: none;
+}
+.conn-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border-left: 3px solid var(--muted);
+  background: rgba(255, 255, 255, .03);
+}
+.conn-row.ok {
+  border-left-color: var(--green);
+}
+.conn-row.fail {
+  border-left-color: var(--red);
+}
+.conn-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+  color: var(--text);
+  font-size: 12.5px;
+}
+.conn-badge {
+  font-weight: 700;
+}
+.conn-row.ok .conn-badge {
+  color: var(--green);
+}
+.conn-row.fail .conn-badge {
+  color: var(--red);
+}
+.conn-line {
+  word-break: break-all;
+}
+.conn-note {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}

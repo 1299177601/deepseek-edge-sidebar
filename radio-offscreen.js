@@ -426,6 +426,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     return;
   }
+
+  // 连接自检：由侧栏设置里的「测试连接」触发，不需要处于监听中。
+  if (msg.type === 'radio:test-asr') {
+    probeWhisper(msg.asrUrl || config.asrUrl)
+      .then((r) => {
+        try {
+          sendResponse(r);
+        } catch (e) {
+          /* ignore */
+        }
+      })
+      .catch((e) => {
+        try {
+          sendResponse({ ok: false, error: String((e && e.message) || e) });
+        } catch (x) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
+  if (msg.type === 'radio:test-deepseek') {
+    const testCfg = { ...config, ...(msg.cfg && typeof msg.cfg === 'object' ? msg.cfg : {}) };
+    probeDeepseek(testCfg)
+      .then((r) => {
+        try {
+          sendResponse(r);
+        } catch (e) {
+          /* ignore */
+        }
+      })
+      .catch((e) => {
+        try {
+          sendResponse({ ok: false, error: String((e && e.message) || e) });
+        } catch (x) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
 });
 
 const ready = (async () => {
@@ -1169,6 +1209,113 @@ function resolveChatEndpoint(cfg) {
     url = 'https://api.deepseek.com/chat/completions';
   }
   return url;
+}
+
+// 从转写接口地址推导健康检查地址（.../v1/audio/transcriptions → .../health）。
+function deriveHealthUrl(asrUrl) {
+  try {
+    const u = new URL(String(asrUrl || '').trim() || DEFAULT_CONFIG.asrUrl);
+    const m = u.pathname.match(/^(.*)\/v1\/audio\/transcriptions\/?$/);
+    u.pathname = (m ? m[1] : '') + '/health';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+// 连接测试：本地 Whisper 是否连通 + 服务端默认语言 / 已加载模型。
+async function probeWhisper(asrUrl, timeoutMs = 4000) {
+  const url = deriveHealthUrl(asrUrl);
+  if (!url) return { ok: false, url: '', error: '转写接口地址不是合法的 URL' };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, { method: 'GET', signal: ctrl.signal, cache: 'no-store' });
+    const ms = Date.now() - t0;
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (e) {
+      data = null;
+    }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.error);
+      return {
+        ok: false,
+        url,
+        status: res.status,
+        ms,
+        error: 'HTTP ' + res.status + (detail ? '：' + String(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 160) : '')
+      };
+    }
+    if (!data || typeof data !== 'object') {
+      return { ok: false, url, status: res.status, ms, error: '健康检查返回的不是 JSON（可能不是 Whisper 兼容服务）' };
+    }
+    const dl = typeof data.default_language === 'string' ? data.default_language.trim() : '';
+    const dm = typeof data.default_model === 'string' ? data.default_model.trim() : '';
+    const loaded = Array.isArray(data.loaded_models) ? data.loaded_models.map((x) => String(x)) : [];
+    return {
+      ok: true,
+      url,
+      status: res.status,
+      ms,
+      statusText: String(data.status || ''),
+      defaultLanguage: dl,
+      defaultModel: dm,
+      loadedModels: loaded
+    };
+  } catch (err) {
+    if (err && err.name === 'AbortError') return { ok: false, url, error: '请求超时（' + Math.round(timeoutMs / 1000) + ' 秒）' };
+    return { ok: false, url, error: '连不上：' + ((err && err.message) || String(err)) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 连接测试：向当前配置的 DeepSeek 端点发一条极短请求，回显「请求里的模型名」与「接口响应里的 model 字段」。
+// 模型自己回答“我是谁”不可靠，所以这里显示的是请求体与响应字段，而不是让模型自报身份。
+async function probeDeepseek(cfg, timeoutMs = 20000) {
+  const c = cfg && typeof cfg === 'object' ? cfg : config;
+  const url = resolveChatEndpoint(c);
+  const model = String(c.deepseekModel || 'deepseek-chat').trim() || 'deepseek-chat';
+  let key = '';
+  try {
+    key = await resolveDeepseekKey(c.deepseekKey);
+  } catch (e) {
+    key = '';
+  }
+  if (!key) {
+    return { ok: false, url, model, error: '未配置 DeepSeek API Key（电台设置里没填，主侧栏设置里也没有可用的 DeepSeek Key）' };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const t0 = Date.now();
+  try {
+    const data = await postChat(
+      url,
+      {
+        model,
+        temperature: 0,
+        max_tokens: 8,
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }]
+      },
+      key,
+      ctrl.signal
+    );
+    const ms = Date.now() - t0;
+    const returned = data && typeof data.model === 'string' ? data.model.trim() : '';
+    const content = String((data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '');
+    return { ok: true, url, model, returnedModel: returned, ms, content: content.slice(0, 60) };
+  } catch (err) {
+    if (err && err.name === 'AbortError') return { ok: false, url, model, error: '请求超时（' + Math.round(timeoutMs / 1000) + ' 秒）' };
+    return { ok: false, url, model, error: String((err && err.message) || err) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function translateText(raw, hist, cfg, signal) {

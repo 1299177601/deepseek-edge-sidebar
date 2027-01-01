@@ -427,6 +427,12 @@
           <div id="termsMount" class="terms-mount"></div>
         </details>
 
+        <div class="conn-test">
+          <button id="testConnBtn" class="test-btn" type="button">测试连接（Whisper + DeepSeek）</button>
+          <div id="testResult" class="conn-result" hidden></div>
+          <small class="conn-note">Whisper 只查一次 /health（不发任何音频）；DeepSeek 会发一条极短的测试消息，可能消耗极少量 token。测试使用的是当前已保存的设置。</small>
+        </div>
+
         <p class="privacy">
           设置保存在 chrome.storage.local。本扩展只捕获「标签页音频」，不使用麦克风；捕获后音频会在本机重放，保持标签页声音正常播放。
         </p>

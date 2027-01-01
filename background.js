@@ -249,6 +249,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === 'radio:ensure-offscreen') {
+    // 侧栏「测试连接」前先确保离屏文档存在（未监听时 offscreen 默认不存在）。只创建，不启动捕获。
+    enqueueControl(() => ensureOffscreen())
+      .then(() => {
+        try {
+          sendResponse({ ok: true });
+        } catch (e) {
+          /* ignore */
+        }
+      })
+      .catch((err) => {
+        try {
+          sendResponse({ ok: false, error: String((err && err.message) || err) });
+        } catch (e) {
+          /* ignore */
+        }
+      });
+    return true;
+  }
+
   if (msg.type === 'radio:offscreen-state') {
     // 捕获过程中意外结束（标签页关闭/刷新、音频流结束、MediaRecorder 出错）
     if (msg.status === 'error') {

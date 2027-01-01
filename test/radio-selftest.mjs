@@ -885,6 +885,117 @@ await checkAsync('postChat: AbortError while reading response body propagates in
   }
 });
 
+check('connection test: deriveHealthUrl maps transcription endpoints to /health', () => {
+  assert.equal(runInOff("deriveHealthUrl('http://127.0.0.1:8010/v1/audio/transcriptions')"), 'http://127.0.0.1:8010/health');
+  assert.equal(runInOff("deriveHealthUrl('https://example.com/asr/v1/audio/transcriptions/')"), 'https://example.com/asr/health');
+  assert.equal(runInOff("deriveHealthUrl('http://127.0.0.1:8010/api/v1/audio/transcriptions?x=1')"), 'http://127.0.0.1:8010/api/health');
+  assert.equal(runInOff("deriveHealthUrl('not a url')"), '');
+  assert.equal(runInOff("deriveHealthUrl('')"), 'http://127.0.0.1:8010/health');
+});
+
+await checkAsync('connection test: probeWhisper reports health, default language and loaded models', async () => {
+  const calls = [];
+  offCtx.fetch = async (url, opts) => {
+    calls.push({ url: String(url), method: opts && opts.method });
+    if (String(url).includes(':9999/')) {
+      return { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', default_model: 'small', default_language: 'auto', loaded_models: ['small'] })
+    };
+  };
+  try {
+    const ok = JSON.parse(
+      await runInOff("probeWhisper('http://127.0.0.1:8010/v1/audio/transcriptions').then((r) => JSON.stringify(r))")
+    );
+    assert.equal(ok.ok, true);
+    assert.equal(ok.url, 'http://127.0.0.1:8010/health');
+    assert.equal(ok.status, 200);
+    assert.equal(ok.defaultLanguage, 'auto');
+    assert.equal(ok.defaultModel, 'small');
+    assert.deepEqual(ok.loadedModels, ['small']);
+    assert.equal(calls[0].method, 'GET');
+
+    const bad = JSON.parse(
+      await runInOff("probeWhisper('http://127.0.0.1:9999/v1/audio/transcriptions').then((r) => JSON.stringify(r))")
+    );
+    assert.equal(bad.ok, false);
+    assert.equal(bad.status, 404);
+    assert.match(bad.error, /HTTP 404/);
+    assert.match(bad.error, /Not Found/);
+
+    const invalid = JSON.parse(
+      await runInOff("probeWhisper('not a url').then((r) => JSON.stringify(r))")
+    );
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.error, /不是合法的 URL/);
+
+    offCtx.fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    const down = JSON.parse(
+      await runInOff("probeWhisper('http://127.0.0.1:8010/v1/audio/transcriptions').then((r) => JSON.stringify(r))")
+    );
+    assert.equal(down.ok, false);
+    assert.match(down.error, /连不上/);
+  } finally {
+    offCtx.fetch = undefined;
+  }
+});
+
+await checkAsync('connection test: probeDeepseek reports request model and the model field returned by the API', async () => {
+  const calls = [];
+  offCtx.fetch = async (url, opts) => {
+    calls.push({ url: String(url), auth: opts.headers.Authorization, body: JSON.parse(opts.body) });
+    if (calls.length === 1) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ model: 'deepseek-flash', choices: [{ message: { content: 'pong' } }] })
+      };
+    }
+    return { ok: false, status: 401, text: async () => '{"error":{"message":"bad key"}}' };
+  };
+  try {
+    const ok = JSON.parse(
+      await runInOff(
+        "probeDeepseek({ deepseekUrl: 'https://api.deepseek.com/anthropic', deepseekKey: 'sk-test-123', deepseekModel: 'deepseek-flash' }).then((r) => JSON.stringify(r))"
+      )
+    );
+    assert.equal(ok.ok, true);
+    assert.equal(ok.url, 'https://api.deepseek.com/chat/completions');
+    assert.equal(ok.model, 'deepseek-flash');
+    assert.equal(ok.returnedModel, 'deepseek-flash');
+    assert.equal(calls[0].auth, 'Bearer sk-test-123');
+    assert.equal(calls[0].body.model, 'deepseek-flash');
+    assert.equal(calls[0].body.stream, false);
+    assert.ok(calls[0].body.max_tokens <= 16);
+
+    const bad = JSON.parse(
+      await runInOff(
+        "probeDeepseek({ deepseekUrl: 'https://api.deepseek.com/chat/completions', deepseekKey: 'sk-test-123', deepseekModel: 'deepseek-flash' }).then((r) => JSON.stringify(r))"
+      )
+    );
+    assert.equal(bad.ok, false);
+    assert.equal(bad.model, 'deepseek-flash');
+    assert.match(bad.error, /401/);
+    assert.match(bad.error, /bad key/);
+    assert.equal(calls[1].body.model, 'deepseek-flash');
+
+    const noKey = JSON.parse(
+      await runInOff(
+        "(async () => { const prevResolve = resolveDeepseekKey; resolveDeepseekKey = async () => ''; try { return JSON.stringify(await probeDeepseek({ deepseekUrl: 'https://api.deepseek.com/chat/completions', deepseekKey: '', deepseekModel: 'deepseek-chat' })); } finally { resolveDeepseekKey = prevResolve; } })()"
+      )
+    );
+    assert.equal(noKey.ok, false);
+    assert.match(noKey.error, /未配置 DeepSeek API Key/);
+  } finally {
+    offCtx.fetch = undefined;
+  }
+});
+
 check('manifest: JSON valid and referenced files exist', () => {
   const m = JSON.parse(read('manifest.json'));
   assert.equal(m.manifest_version, 3);
